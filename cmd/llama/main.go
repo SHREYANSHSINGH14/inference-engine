@@ -1,0 +1,243 @@
+package main
+
+import (
+	"flag"
+	"fmt"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strconv"
+	"strings"
+	"time"
+
+	"inferenceengine/llama"
+)
+
+// repoRoot walks up from the working directory looking for go.mod, so that the
+// default -model path resolves the same way no matter which directory you run
+// from. A real engine would simply require the flag; this is a convenience for
+// development, which is why it lives in cmd/ and not in the llama package.
+func repoRoot() string {
+	dir, err := os.Getwd()
+	if err != nil {
+		return "."
+	}
+	for {
+		if _, err := os.Stat(filepath.Join(dir, "go.mod")); err == nil {
+			return dir
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return "." // walked to the filesystem root without finding go.mod
+		}
+		dir = parent
+	}
+}
+
+// parseTokens turns "19556,253" into []int{19556, 253}.
+//
+// Validating against vocabSize here rather than deeper in: an out-of-range ID would
+// otherwise index past the end of the embedding table and surface as a bare slice
+// panic. This is the CLI boundary, so bad input gets an error.
+func parseTokens(s string, vocabSize int) ([]int, error) {
+	fields := strings.Split(s, ",")
+	tokens := make([]int, 0, len(fields))
+	for _, f := range fields {
+		f = strings.TrimSpace(f)
+		if f == "" {
+			continue
+		}
+		id, err := strconv.Atoi(f)
+		if err != nil {
+			return nil, fmt.Errorf("token %q is not an integer: %w", f, err)
+		}
+		if id < 0 || id >= vocabSize {
+			return nil, fmt.Errorf("token %d is outside the vocabulary [0, %d)", id, vocabSize)
+		}
+		tokens = append(tokens, id)
+	}
+	if len(tokens) == 0 {
+		return nil, fmt.Errorf("no token IDs given")
+	}
+	return tokens, nil
+}
+
+func main() {
+	defaultModel := filepath.Join(repoRoot(), "SmolLM2-135M")
+	modelDir := flag.String("model", defaultModel, "directory holding config.json and model.safetensors")
+	tokensArg := flag.String("tokens", "12809,936", "comma-separated token IDs to run the forward pass on (19556 is 'Hello')")
+	showConfig := flag.Bool("config", false, "print the parsed model config before running")
+	maxNew := flag.Int("max", 40, "maximum number of tokens to generate before stopping")
+	temp := flag.Float64("temp", 6, "sampling temperature; 0 is greedy and reproducible")
+	topK := flag.Int("topk", 40, "restrict sampling to the K highest-scoring tokens; 0 is the whole vocabulary")
+	seed := flag.Int64("seed", 1, "RNG seed, so a sampled run can be reproduced")
+	flag.Parse()
+
+	fmt.Printf("Loading model from %s...\n", *modelDir)
+	loadStart := time.Now()
+	model := llama.NewLlamaForCausalLM(*modelDir)
+	fmt.Printf("Loaded in %s\n", time.Since(loadStart).Round(time.Millisecond))
+
+	if *showConfig {
+		printConfig(model.Config())
+	}
+
+	tokens, err := parseTokens(*tokensArg, model.Config().VocabSize)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
+		os.Exit(1)
+	}
+
+	// vocab.json is only needed to render the IDs as text; the engine never sees it.
+	vocab, err := loadVocab(*modelDir)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
+		os.Exit(1)
+	}
+
+	fmt.Printf("prompt ids : %s\n", joinInts(tokens))
+	fmt.Println()
+
+	// Stream the text rather than redrawing it: print the prompt once, then only the
+	// bytes each new token adds. Nothing is ever rewritten, so newlines in the output
+	// and lines wider than the terminal are harmless.
+	//
+	// The delta comes from decoding the whole sequence, not the new token alone,
+	// because decode works in raw bytes and a single token can carry only part of a
+	// multi-byte UTF-8 character. The terminal assembles the character once the rest
+	// of its bytes arrive.
+	printed := vocab.decode(tokens)
+	fmt.Print(printed)
+
+	// Greedy generation: feed everything so far, take the argmax, append, repeat.
+	//
+	// There is no KV cache yet, so every step re-runs the whole prompt from scratch.
+	// Step n does n tokens of work, which makes the whole loop quadratic. A cache
+	// turns each step back into one token of work.
+	eos := model.Config().EOSTokenID
+	promptLen := len(tokens)
+
+	// Which token to pick is the CLI's policy, not the engine's, so the sampler is
+	// built here and handed in. Temperature 0 means greedy, which never touches the
+	// RNG and stays reproducible for comparing against a reference.
+	sampler := llama.NewSampler(*temp, *topK, *seed)
+
+	// feed is what goes through the model this step. The first pass is prefill -- the
+	// whole prompt at once. After that the KV cache already holds every earlier
+	// token, so each step feeds only the new one. Feeding the whole prompt again
+	// would re-append it to the cache and corrupt every position.
+	feed := tokens
+
+	fwdStart := time.Now()
+	stopped := ""
+	for len(tokens)-promptLen < *maxNew {
+		pred := model.Forward(feed, sampler)
+
+		if pred == eos {
+			stopped = fmt.Sprintf("end-of-text token %d", eos)
+			break
+		}
+
+		tokens = append(tokens, pred)
+		text := vocab.decode(tokens)
+		fmt.Print(text[len(printed):])
+		printed = text
+
+		feed = []int{pred}
+	}
+	elapsed := time.Since(fwdStart)
+	fmt.Print("\n\n") // end the streamed text so the summary starts on its own line
+
+	if stopped == "" {
+		stopped = fmt.Sprintf("-max %d reached", *maxNew)
+	}
+
+	// tokens already holds the prompt plus everything generated -- the loop appended
+	// each prediction as it went, so there is nothing left to add here.
+	generated := len(tokens) - promptLen
+	perTok := elapsed
+	if generated > 0 {
+		perTok = elapsed / time.Duration(generated)
+	}
+
+	fmt.Printf("sampling   : temp %.2f  topk %d  seed %d\n", *temp, *topK, *seed)
+	fmt.Printf("stopped    : %s\n", stopped)
+	fmt.Printf("all ids    : %s\n", joinInts(tokens))
+	fmt.Printf("full text  : %q\n", vocab.decode(tokens))
+	fmt.Printf("generated  : %d token(s) in %s  (%s/tok, %.2f tok/s)\n",
+		generated, elapsed.Round(time.Millisecond), perTok.Round(time.Millisecond),
+		float64(generated)/elapsed.Seconds())
+}
+
+// joinInts renders token IDs comma-separated, the same form the -tokens flag takes,
+// so the output can be pasted straight back in to continue from here.
+func joinInts(ids []int) string {
+	parts := make([]string, len(ids))
+	for i, id := range ids {
+		parts[i] = strconv.Itoa(id)
+	}
+	return strings.Join(parts, ",")
+}
+
+// printConfig prints one Config field per line, labelled with both the Go field
+// name and the json tag it was populated from, so the output can be diffed against
+// config.json by eye.
+//
+// Reflection rather than a hand-written list of fields: a new field in Config then
+// shows up here for free instead of being silently omitted.
+func printConfig(c llama.Config) {
+	fmt.Println("Model configuration:")
+
+	v := reflect.ValueOf(c)
+	t := v.Type()
+	for i := 0; i < t.NumField(); i++ {
+		name := t.Field(i).Name
+		key := t.Field(i).Tag.Get("json")
+		field := v.Field(i)
+
+		// The only map in here is the safetensors header, which runs to hundreds of
+		// entries. Print its size rather than its contents.
+		var val any = field.Interface()
+		if field.Kind() == reflect.Map {
+			val = fmt.Sprintf("%d entries", field.Len())
+		}
+
+		fmt.Printf("  %-18s %-26s %v\n", name, "("+key+")", val)
+	}
+}
+
+// progressWidth is how many cells the bar occupies.
+const progressWidth = 24
+
+// progress rewrites a single status line in place.
+//
+// The trick is the leading \r: carriage return moves the cursor to column 0 without
+// starting a new line, so the next write overwrites what is already there. That is
+// all a download bar or a percentage counter is doing.
+//
+// The trailing spaces matter -- \r only moves the cursor, it does not erase. Without
+// padding, a shorter line would leave the tail of the previous, longer one behind.
+func progress(done, total int, elapsed time.Duration) {
+	if total <= 0 {
+		return
+	}
+	filled := done * progressWidth / total
+	if filled > progressWidth {
+		filled = progressWidth
+	}
+	bar := strings.Repeat("#", filled) + strings.Repeat("-", progressWidth-filled)
+
+	perTok := elapsed
+	if done > 0 {
+		perTok = elapsed / time.Duration(done)
+	}
+
+	fmt.Printf("\r  [%s] %d/%d  %s elapsed  %s/tok     ",
+		bar, done, total,
+		elapsed.Round(time.Millisecond), perTok.Round(time.Millisecond))
+}
+
+// clearLine wipes the progress line so the summary below it starts clean.
+func clearLine() {
+	fmt.Printf("\r%s\r", strings.Repeat(" ", progressWidth+48))
+}

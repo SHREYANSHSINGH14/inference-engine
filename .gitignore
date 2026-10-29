@@ -1,0 +1,25 @@
+# The model weights. 1.8 GB on disk, and model.safetensors alone is 257 MB, past
+# GitHub's 100 MB per-file limit. It is also a downloadable artifact rather than
+# source. Fetch it with:
+#
+#   git clone https://huggingface.co/HuggingFaceTB/SmolLM2-135M
+#
+SmolLM2-135M/
+
+# Third-party source kept locally to read, not to redistribute:
+#   reference/yalm                     -- another from-scratch engine, its own repo
+#   reference/modeling_llama_v4.40.1.py -- HuggingFace transformers, Apache-2.0
+#
+# reference/yalm also has its own .git, so committing this directory would record a
+# gitlink with no .gitmodules and clones would get an empty folder.
+reference/
+
+# Compiled binaries. Spelled out in full rather than as /llama, which would also
+# match the llama/ source directory.
+/llama/llama
+/cmd/llama/llama
+
+# Go build and test artifacts
+*.test
+*.out
+*.prof
