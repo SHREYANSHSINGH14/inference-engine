@@ -599,3 +599,214 @@ func TestArgMaxRejectsMultipleRows(t *testing.T) {
 
 	assert.Panics(t, func() { argMax(logits) }, "two rows, no single answer")
 }
+
+// --- BatchedMatMul ---------------------------------------------------------------
+
+// Two independent 2-D matmuls, one per batch index.
+//
+//	batch 0: | 1 2 3 |   |  7  8 |   |  58  64 |
+//	         | 4 5 6 | @ |  9 10 | = | 139 154 |
+//	                     | 11 12 |
+//
+//	batch 1: | 1 0 0 |   | 1 2 |   | 1 2 |
+//	         | 0 1 0 | @ | 3 4 | = | 3 4 |     (first two rows of B)
+//	                     | 5 6 |
+func TestBatchedMatMul(t *testing.T) {
+	a, err := FromSlice([]float32{
+		1, 2, 3, 4, 5, 6,
+		1, 0, 0, 0, 1, 0,
+	}, 2, 2, 3)
+	if !assert.NoError(t, err, "Failed to create a") {
+		return
+	}
+	b, err := FromSlice([]float32{
+		7, 8, 9, 10, 11, 12,
+		1, 2, 3, 4, 5, 6,
+	}, 2, 3, 2)
+	if !assert.NoError(t, err, "Failed to create b") {
+		return
+	}
+
+	got := BatchedMatMul(a, b)
+
+	assert.Equal(t, []int{2, 2, 2}, got.Shape, "[batch, M, N]")
+	assert.Equal(t, []float32{58, 64, 139, 154, 1, 2, 3, 4}, got.Data, "each batch multiplied on its own")
+}
+
+// A size-1 batch axis on B is reused against every batch of A -- one weight shared
+// by several inputs.
+func TestBatchedMatMulBroadcastsB(t *testing.T) {
+	a, err := FromSlice([]float32{
+		1, 2, 3, 4, 5, 6,
+		1, 0, 0, 0, 1, 0,
+	}, 2, 2, 3)
+	if !assert.NoError(t, err, "Failed to create a") {
+		return
+	}
+	b, err := FromSlice([]float32{7, 8, 9, 10, 11, 12}, 1, 3, 2)
+	if !assert.NoError(t, err, "Failed to create b") {
+		return
+	}
+
+	got := BatchedMatMul(a, b)
+
+	// batch 1 picks rows 0 and 1 of the shared B: [7 8], [9 10]
+	assert.Equal(t, []int{2, 2, 2}, got.Shape, "batch axis resolves to 2")
+	assert.Equal(t, []float32{58, 64, 139, 154, 7, 8, 9, 10}, got.Data, "B reused for both batches")
+}
+
+// Broadcasting works from the left operand too.
+//
+//	A @ B1 = | 1 2 3 |   | 1 2 |   | 22 28 |
+//	         | 4 5 6 | @ | 3 4 | = | 49 64 |
+//	                     | 5 6 |
+func TestBatchedMatMulBroadcastsA(t *testing.T) {
+	a, err := FromSlice([]float32{1, 2, 3, 4, 5, 6}, 1, 2, 3)
+	if !assert.NoError(t, err, "Failed to create a") {
+		return
+	}
+	b, err := FromSlice([]float32{
+		7, 8, 9, 10, 11, 12,
+		1, 2, 3, 4, 5, 6,
+	}, 2, 3, 2)
+	if !assert.NoError(t, err, "Failed to create b") {
+		return
+	}
+
+	got := BatchedMatMul(a, b)
+
+	assert.Equal(t, []int{2, 2, 2}, got.Shape, "batch axis resolves to 2")
+	assert.Equal(t, []float32{58, 64, 139, 154, 22, 28, 49, 64}, got.Data, "A reused for both batches")
+}
+
+// Rank 2 has no batch axes, so it must agree with plain MatMul exactly.
+func TestBatchedMatMulRank2MatchesMatMul(t *testing.T) {
+	a, err := FromSlice([]float32{1, 2, 3, 4, 5, 6}, 2, 3)
+	if !assert.NoError(t, err, "Failed to create a") {
+		return
+	}
+	b, err := FromSlice([]float32{7, 8, 9, 10, 11, 12}, 3, 2)
+	if !assert.NoError(t, err, "Failed to create b") {
+		return
+	}
+
+	assert.Equal(t, MatMul(a, b).Data, BatchedMatMul(a, b).Data, "no batch axes, same answer")
+}
+
+// Two batch axes, broadcasting on a different one each side, so the recursion has to
+// go two levels deep and pick the right index at each. With 1x1 matrices every
+// "matmul" is a single multiply, so out[i][j] = a[i] * b[j].
+func TestBatchedMatMulTwoBatchAxes(t *testing.T) {
+	a, err := FromSlice([]float32{2, 3}, 2, 1, 1, 1) // varies on axis 0
+	if !assert.NoError(t, err, "Failed to create a") {
+		return
+	}
+	b, err := FromSlice([]float32{10, 100}, 1, 2, 1, 1) // varies on axis 1
+	if !assert.NoError(t, err, "Failed to create b") {
+		return
+	}
+
+	got := BatchedMatMul(a, b)
+
+	assert.Equal(t, []int{2, 2, 1, 1}, got.Shape, "both batch axes resolve to 2")
+	assert.Equal(t, []float32{20, 200, 30, 300}, got.Data, "an outer product across the two batch axes")
+}
+
+// The case BatchedMatMul exists for: grouped-query attention with no copies.
+//
+// q is [2 tokens, 8] = 4 heads of 2. Group 0 is heads 0 and 1, which share one KV
+// band. Viewed as [head, token, dim] that group is strides (2, 8, 1) over q's own
+// memory -- a column band can't be a rank-2 view, but it can be a rank-3 one. The KV
+// band is broadcast across the head axis with a batch stride of 0, so it is read once
+// for both heads rather than copied.
+//
+// The answer must match running each head on its own through MatMul.
+func TestBatchedMatMulGQAView(t *testing.T) {
+	qData := []float32{
+		1, 2, 3, 4, 5, 6, 7, 8,
+		9, 10, 11, 12, 13, 14, 15, 16,
+	}
+	kData := []float32{1, 0, 0, 1, 1, 1} // [n=3, head_dim=2]
+
+	q, err := FromSlice(qData, 2, 8)
+	if !assert.NoError(t, err, "Failed to create q") {
+		return
+	}
+	k, err := FromSlice(kData, 3, 2)
+	if !assert.NoError(t, err, "Failed to create k") {
+		return
+	}
+
+	for g := 0; g < 2; g++ {
+		group := &Tensor{Data: qData, Shape: []int{2, 2, 2}, Strides: []int{2, 8, 1}, Offset: g * 4}
+		kT := &Tensor{Data: kData, Shape: []int{1, 2, 3}, Strides: []int{0, 1, 2}}
+
+		got := BatchedMatMul(group, kT)
+		assert.Equal(t, []int{2, 2, 3}, got.Shape, "[head, token, key]")
+
+		for i := 0; i < 2; i++ {
+			h := g*2 + i
+			want := MatMul(q.Slice(1, h*2, h*2+2), k.T())
+			for r := 0; r < 2; r++ {
+				for c := 0; c < 3; c++ {
+					assert.Equal(t, want.At(r, c), got.At(i, r, c), "group %d head %d (%d,%d)", g, h, r, c)
+				}
+			}
+		}
+	}
+}
+
+func TestBatchedMatMulRejectsRankMismatch(t *testing.T) {
+	a := NewTensor(2, 2, 3)
+	b := NewTensor(3, 2)
+
+	assert.Panics(t, func() { BatchedMatMul(a, b) }, "rank 3 against rank 2")
+}
+
+func TestBatchedMatMulRejectsRank1(t *testing.T) {
+	a := NewTensor(3)
+	b := NewTensor(3)
+
+	assert.Panics(t, func() { BatchedMatMul(a, b) }, "needs at least the two matrix axes")
+}
+
+func TestBatchedMatMulRejectsInnerMismatch(t *testing.T) {
+	a := NewTensor(2, 2, 3)
+	b := NewTensor(2, 4, 2)
+
+	assert.Panics(t, func() { BatchedMatMul(a, b) }, "K is 3 on the left and 4 on the right")
+}
+
+// 2 against 3 on a batch axis can't broadcast: neither side is 1.
+func TestBatchedMatMulRejectsIncompatibleBatch(t *testing.T) {
+	a := NewTensor(2, 2, 3)
+	b := NewTensor(3, 3, 2)
+
+	assert.Panics(t, func() { BatchedMatMul(a, b) }, "batch sizes 2 and 3")
+}
+
+// --- matmulInto ------------------------------------------------------------------
+
+// The destination can itself be a strided view. Writing into the middle two columns
+// of a [2, 4] buffer must fill exactly those and leave the rest untouched -- that is
+// how BatchedMatMul lands each batch element in its own slab of the output.
+func TestMatmulIntoStridedDestination(t *testing.T) {
+	buf := NewTensor(2, 4)
+	dst := buf.Slice(1, 1, 3) // [2, 2], Offset 1, Strides (4, 1)
+
+	a, err := FromSlice([]float32{1, 2, 3, 4}, 2, 2)
+	if !assert.NoError(t, err, "Failed to create a") {
+		return
+	}
+	identity, err := FromSlice([]float32{1, 0, 0, 1}, 2, 2)
+	if !assert.NoError(t, err, "Failed to create identity") {
+		return
+	}
+
+	matmulInto(dst, a, identity)
+
+	assert.Equal(t, []float32{
+		0, 1, 2, 0,
+		0, 3, 4, 0,
+	}, buf.Data, "only the viewed columns were written")
+}

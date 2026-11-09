@@ -1,6 +1,7 @@
 package llama
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -167,6 +168,32 @@ func TestReshape(t *testing.T) {
 	}
 	assert.Equal(t, []int{4, 1}, grid.Strides, "row-major strides for (3,4)")
 	assert.Equal(t, float32(120), grid.At(2, 3), "same element, new indices")
+
+	d := []float32{0, 1, 2, 3, 4, 5, 6, 7, 8}
+	x, err = FromSlice(d, 1, 9)
+	if !assert.NoError(t, err, "Failed to create tensor") {
+		return
+	}
+	matrix, err := x.Reshape(3, 3)
+	if !assert.NoError(t, err, "Reshape to (3,3)") {
+		return
+	}
+	assert.Equal(t, []int{3, 1}, matrix.Strides, "row-major strides for (3,3)")
+	assert.Equal(t, float32(8), matrix.At(2, 2), "same element, new indices")
+
+	d = []float32{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26}
+	x, err = FromSlice(d, 3, 9)
+	if !assert.NoError(t, err, "Failed to create tensor") {
+		return
+	}
+	matrix, err = x.Reshape(9, 3)
+	if !assert.NoError(t, err, "Reshape to (9,3)") {
+		return
+	}
+	assert.Equal(t, []int{3, 1}, matrix.Strides, "row-major strides for (9,3)")
+	assert.Equal(t, float32(8), matrix.At(2, 2))
+	assert.Equal(t, float32(17), matrix.At(5, 2))
+	assert.Equal(t, float32(26), matrix.At(8, 2), "same element, new indices")
 }
 
 // Offset survives a reshape, so reshaping a slice still addresses that slice.
@@ -370,4 +397,36 @@ func TestMulRejectsShapeMismatch(t *testing.T) {
 
 	assert.PanicsWithValue(t, "Mul: shape [2 2] and shape [3 3]", func() { x.Mul(bigger) },
 		"a larger operand would silently multiply by a sub-block")
+}
+
+func TestScenario(t *testing.T) {
+	qs := []float32{1, 0, 0, 1, 1, 0, 1, 1}
+	ks := []float32{1, 0, 0, 1, 1, 1, 1, -1}
+	vs := []float32{10, 0, 0, 10, 4, 0, 0, 4}
+
+	q, err := FromSlice(qs, 4, 1, 2)
+	assert.NoError(t, err)
+	k, err := FromSlice(ks, 2, 2, 2)
+	assert.NoError(t, err)
+	v, err := FromSlice(vs, 2, 2, 2)
+	assert.NoError(t, err)
+
+	fmt.Println("================")
+	fmt.Println(q)
+	fmt.Println(k)
+	fmt.Println(v)
+	fmt.Println("================")
+
+	q, err = q.Reshape(2, 2, 1, 2)
+	assert.NoError(t, err)
+	k, err = k.Reshape(2, 1, 2, 2)
+	assert.NoError(t, err)
+	v, err = v.Reshape(2, 1, 2, 2)
+	assert.NoError(t, err)
+
+	fmt.Println("================")
+	fmt.Println(q)
+	fmt.Println(k)
+	fmt.Println(v)
+	fmt.Println("================")
 }

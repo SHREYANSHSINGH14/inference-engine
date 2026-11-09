@@ -1,6 +1,9 @@
 package llama
 
-import "fmt"
+import (
+	"fmt"
+	"strings"
+)
 
 // Tensor is a view over a flat, shared []float32.
 //
@@ -265,4 +268,45 @@ func (t *Tensor) valid() bool {
 		max += (n - 1) * t.Strides[i]
 	}
 	return max < len(t.Data)
+}
+
+func (t *Tensor) String() string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "Tensor(shape=%v, strides=%v)\n", t.Shape, t.Strides)
+
+	if len(t.Shape) == 0 { // scalar
+		fmt.Fprintf(&b, "%g", t.Data[t.Offset])
+		return b.String()
+	}
+
+	t.format(&b, 0, t.Offset)
+	return b.String()
+}
+
+// format prints the sub-tensor that starts at dimension `dim`, whose first
+// element sits at Data[off].
+func (t *Tensor) format(b *strings.Builder, dim, off int) {
+	last := len(t.Shape) - 1
+	b.WriteByte('[')
+
+	for i := 0; i < t.Shape[dim]; i++ {
+		pos := off + i*t.Strides[dim] // ← the whole stride idea, one dim at a time
+
+		if dim == last {
+			if i > 0 {
+				b.WriteString(", ")
+			}
+			fmt.Fprintf(b, "%g", t.Data[pos])
+			continue
+		}
+
+		if i > 0 {
+			b.WriteByte(',')
+			b.WriteString(strings.Repeat("\n", last-dim)) // more blank lines between bigger blocks
+			b.WriteString(strings.Repeat(" ", dim+1))     // line up under the open brackets
+		}
+		t.format(b, dim+1, pos)
+	}
+
+	b.WriteByte(']')
 }

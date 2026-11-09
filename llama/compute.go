@@ -30,13 +30,110 @@ func MatMul(a, b *Tensor) *Tensor {
 		panic(fmt.Sprintf("MatMul: right operand is out of bounds (shape %v, strides %v, offset %d, len(data) %d)", b.Shape, b.Strides, b.Offset, len(b.Data)))
 	}
 
-	rows, inner, cols := a.Shape[0], a.Shape[1], b.Shape[1]
-	out := NewTensor(rows, cols)
+	out := NewTensor(a.Shape[0], b.Shape[1])
+	matmulInto(out, a, b)
+	return out
+}
 
-	// TODO: one goroutine per output row gives no parallelism at all during decode.
-	// There a.Shape[0] == 1, so a single goroutine does the entire matmul while the
-	// other cores idle. Splitting over output columns, or over `inner` with a
-	// reduction, would fix it. Left as-is deliberately.
+// BatchedMatMul multiplies two tensors of equal rank >= 2 over their last two axes,
+// treating every leading axis as a batch: [..., M, K] @ [..., K, N] -> [..., M, N].
+//
+// Batch axes broadcast: a size-1 batch axis on either side is reused against every
+// index on the other side, so [1, M, K] @ [3, K, N] does three matmuls sharing one A.
+// That is what lets several query heads share one KV band without copying it.
+//
+// The result is a new contiguous tensor. The operands are read through their own
+// strides at every level, batch axes included, so any view works.
+func BatchedMatMul(a, b *Tensor) *Tensor {
+	rank := len(a.Shape)
+	if rank < 2 || len(b.Shape) != rank {
+		panic(fmt.Sprintf("BatchedMatMul: want two tensors of equal rank >= 2, got shapes %v and %v", a.Shape, b.Shape))
+	}
+
+	m, k := a.Shape[rank-2], a.Shape[rank-1]
+	k2, n := b.Shape[rank-2], b.Shape[rank-1]
+	if k != k2 {
+		panic(fmt.Sprintf("BatchedMatMul: inner dimensions differ, %v and %v", a.Shape, b.Shape))
+	}
+
+	// Resolve the batch axes, broadcasting a size-1 axis against the other side.
+	outShape := make([]int, rank)
+	for d := 0; d < rank-2; d++ {
+		sa, sb := a.Shape[d], b.Shape[d]
+		switch {
+		case sa == sb:
+			outShape[d] = sa
+		case sa == 1:
+			outShape[d] = sb
+		case sb == 1:
+			outShape[d] = sa
+		default:
+			panic(fmt.Sprintf("BatchedMatMul: batch axis %d incompatible, %v and %v", d, a.Shape, b.Shape))
+		}
+	}
+	outShape[rank-2] = m
+	outShape[rank-1] = n
+
+	out := NewTensor(outShape...)
+	var wg sync.WaitGroup
+	batchRecurse(a, b, out, 0, a.Offset, b.Offset, 0, &wg)
+	wg.Wait()
+	return out
+}
+
+// batchRecurse walks the batch axes one at a time, carrying each operand's base
+// address down. When only the matrix axes remain, it builds 2-D views at those bases
+// and hands them to matmulInto.
+//
+// The bases are passed by value and a fresh child offset is computed every
+// iteration, so nothing accumulates across siblings.
+func batchRecurse(a, b, out *Tensor, dim, aBase, bBase, oBase int, wg *sync.WaitGroup) {
+	rank := len(out.Shape)
+
+	// Base case: no batch axes left, so this is one 2-D matmul.
+	if dim == rank-2 {
+		aView := &Tensor{Data: a.Data, Offset: aBase, Shape: a.Shape[rank-2:], Strides: a.Strides[rank-2:]}
+		bView := &Tensor{Data: b.Data, Offset: bBase, Shape: b.Shape[rank-2:], Strides: b.Strides[rank-2:]}
+		oView := &Tensor{Data: out.Data, Offset: oBase, Shape: out.Shape[rank-2:], Strides: out.Strides[rank-2:]}
+		matmulInto(oView, aView, bView)
+		return
+	}
+
+	for i := 0; i < out.Shape[dim]; i++ {
+		// Broadcast: a size-1 axis stays at index 0, so its offset does not move.
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			aIdx, bIdx := i, i
+			if a.Shape[dim] == 1 {
+				aIdx = 0
+			}
+			if b.Shape[dim] == 1 {
+				bIdx = 0
+			}
+
+			aChild := aBase + aIdx*a.Strides[dim]
+			bChild := bBase + bIdx*b.Strides[dim]
+			oChild := oBase + i*out.Strides[dim]
+
+			batchRecurse(a, b, out, dim+1, aChild, bChild, oChild, wg)
+		}()
+	}
+}
+
+// matmulInto computes a @ b into dst. a is [M, K], b is [K, N], dst is [M, N], and
+// all three may have any offset and strides -- including dst, which is what lets
+// BatchedMatMul write each batch element straight into its slab of the output.
+//
+// One goroutine per output row, carried over from the original MatMul.
+//
+// TODO: one goroutine per output row gives no parallelism at all during decode.
+// There a.Shape[0] == 1, so a single goroutine does the entire matmul while the
+// other cores idle. Splitting over output columns, or over `inner` with a
+// reduction, would fix it. Left as-is deliberately.
+func matmulInto(dst, a, b *Tensor) {
+	rows, inner, cols := a.Shape[0], a.Shape[1], b.Shape[1]
+
 	var wg sync.WaitGroup
 	for i := 0; i < rows; i++ {
 		wg.Add(1)
@@ -50,6 +147,7 @@ func MatMul(a, b *Tensor) *Tensor {
 			// not either. Computing them inside the innermost loop would redo the same
 			// multiply-add `inner` times for no reason.
 			aRow := a.Offset + i*a.Strides[0]
+			dRow := dst.Offset + i*dst.Strides[0]
 
 			for j := 0; j < cols; j++ {
 				bCol := b.Offset + j*b.Strides[1]
@@ -59,14 +157,11 @@ func MatMul(a, b *Tensor) *Tensor {
 					sum += a.Data[aRow+k*a.Strides[1]] * b.Data[bCol+k*b.Strides[0]]
 				}
 
-				// out is freshly built and contiguous, so this is its own row-major index.
-				out.Data[i*out.Strides[0]+j*out.Strides[1]] = sum
+				dst.Data[dRow+j*dst.Strides[1]] = sum
 			}
 		}(i)
 	}
 	wg.Wait()
-
-	return out
 }
 
 // rmsNormRow normalizes one row: out = x / rms(x) * w. All three have the same length.

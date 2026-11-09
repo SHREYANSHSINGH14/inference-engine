@@ -6,112 +6,133 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
-// A toy config with the same proportions as SmolLM2: head_dim 2, 2 query heads,
-// 1 kv head, so kvDim is 2 and a cache row is 4 wide.
+// A toy config with 2 KV heads of headDim 2, so kvDim is 4 and the head-major layout
+// is actually distinguishable from a token-major one. With a single KV head the two
+// would coincide and the tests could not tell them apart.
 func toyCacheConfig() Config {
-	return Config{Dim: 4, NHeads: 2, NKVHeads: 1, NLayers: 3}
+	return Config{Dim: 4, NHeads: 2, NKVHeads: 2, NLayers: 3}
+}
+
+// One token's projection row: [kvDim] = head 0 is cols 0..2, head 1 is cols 2..4.
+func toyKV(t *testing.T, kRow, vRow []float32) (*Tensor, *Tensor) {
+	t.Helper()
+	k, err := FromSlice(kRow, len(kRow)/4, 4)
+	if !assert.NoError(t, err, "k") {
+		t.FailNow()
+	}
+	v, err := FromSlice(vRow, len(vRow)/4, 4)
+	if !assert.NoError(t, err, "v") {
+		t.FailNow()
+	}
+	return k, v
 }
 
 func TestNewKVCache(t *testing.T) {
 	c := NewKVCache(toyCacheConfig(), 5)
 
-	assert.Equal(t, 3, len(c.layers), "one tensor per layer")
-	assert.Equal(t, 2, c.kvDim, "NKVHeads * (Dim / NHeads) = 1 * 2")
-	assert.Equal(t, []int{5, 4}, c.layers[0].Shape, "[maxT, 2*kvDim]")
+	assert.Equal(t, 3, len(c.k), "one K tensor per layer")
+	assert.Equal(t, 3, len(c.v), "one V tensor per layer")
+	assert.Equal(t, 2, c.nKV, "NKVHeads")
+	assert.Equal(t, 2, c.headDim, "Dim / NHeads")
+	assert.Equal(t, []int{2, 5, 2}, c.k[0].Shape, "[nKV, maxT, headDim]")
+	assert.Equal(t, []int{2, 5, 2}, c.v[0].Shape, "[nKV, maxT, headDim]")
 	assert.Equal(t, 0, c.N(), "nothing cached yet")
 }
 
+// The projection row is token-major; the cache is head-major. Head 0's half of the
+// row and head 1's half land in different blocks.
 func TestKVCacheSetAndGet(t *testing.T) {
 	c := NewKVCache(toyCacheConfig(), 5)
+	k, v := toyKV(t, []float32{10, 11, 12, 13}, []float32{20, 21, 22, 23})
 
-	k, err := FromSlice([]float32{10, 11}, 1, 2)
-	if !assert.NoError(t, err, "k") {
-		return
-	}
-	v, err := FromSlice([]float32{20, 21}, 1, 2)
-	if !assert.NoError(t, err, "v") {
-		return
-	}
-
-	c.Advance(1) // advance first, so the getters can see the row being written
+	c.Advance(1)
 	c.SetKV(1, 0, k, v)
 
-	gotK := c.GetK(1)
-	gotV := c.GetV(1)
+	gotK, gotV := c.GetK(1), c.GetV(1)
 
-	assert.Equal(t, []int{1, 2}, gotK.Shape, "one live row, kvDim wide")
-	assert.Equal(t, float32(10), gotK.At(0, 0), "K column 0")
-	assert.Equal(t, float32(11), gotK.At(0, 1), "K column 1")
-	assert.Equal(t, float32(20), gotV.At(0, 0), "V column 0")
-	assert.Equal(t, float32(21), gotV.At(0, 1), "V column 1")
+	assert.Equal(t, []int{2, 1, 2}, gotK.Shape, "[nKV, n, headDim]")
+	assert.Equal(t, float32(10), gotK.At(0, 0, 0), "head 0, token 0, dim 0")
+	assert.Equal(t, float32(11), gotK.At(0, 0, 1), "head 0, token 0, dim 1")
+	assert.Equal(t, float32(12), gotK.At(1, 0, 0), "head 1 gets the second half of the row")
+	assert.Equal(t, float32(13), gotK.At(1, 0, 1), "head 1, token 0, dim 1")
+	assert.Equal(t, float32(22), gotV.At(1, 0, 0), "V scattered the same way")
 }
 
-// K occupies the low columns and V the high ones in the same row, so the backing
-// data interleaves them per token.
-func TestKVCacheRowLayout(t *testing.T) {
-	c := NewKVCache(toyCacheConfig(), 5)
+// Pins the raw layout. With maxT 3, each head's block is 3 tokens * 2 dims = 6
+// floats, and token 0 of each head sits at the start of its block.
+func TestKVCacheHeadMajorLayout(t *testing.T) {
+	c := NewKVCache(toyCacheConfig(), 3)
+	k, v := toyKV(t, []float32{10, 11, 12, 13}, []float32{20, 21, 22, 23})
 
-	k, _ := FromSlice([]float32{10, 11}, 1, 2)
-	v, _ := FromSlice([]float32{20, 21}, 1, 2)
 	c.SetKV(0, 0, k, v)
 
-	assert.Equal(t, []float32{10, 11, 20, 21, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
-		c.layers[0].Data, "row 0 is [k0 k1 v0 v1], the rest untouched")
+	assert.Equal(t, []float32{
+		10, 11, 0, 0, 0, 0, // head 0: tokens 0, 1, 2
+		12, 13, 0, 0, 0, 0, // head 1: tokens 0, 1, 2
+	}, c.k[0].Data, "each head's keys are one contiguous block")
+	assert.Equal(t, []float32{
+		20, 21, 0, 0, 0, 0,
+		22, 23, 0, 0, 0, 0,
+	}, c.v[0].Data, "V is its own tensor, not interleaved with K")
 }
 
-// Writing at row pos leaves earlier rows alone, which is what makes decode work:
-// each step appends one row without disturbing the history.
+// GetK is laid out exactly as attention wants it: element (g, t, d) is head g's
+// slice of token t's projection row. This is the property that removes the need
+// for any reshape.
+func TestKVCacheGetKMatchesProjectionByHead(t *testing.T) {
+	c := NewKVCache(toyCacheConfig(), 5)
+	k, v := toyKV(t,
+		[]float32{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12},
+		[]float32{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+	) // 3 tokens
+
+	c.Advance(3)
+	c.SetKV(0, 0, k, v)
+	got := c.GetK(0)
+
+	for g := 0; g < 2; g++ {
+		for tok := 0; tok < 3; tok++ {
+			for d := 0; d < 2; d++ {
+				assert.Equal(t, k.At(tok, g*2+d), got.At(g, tok, d), "head %d token %d dim %d", g, tok, d)
+			}
+		}
+	}
+}
+
+// Writing at pos leaves earlier positions alone, which is what makes decode work:
+// each step adds one token without disturbing the history.
 func TestKVCacheWritesAtPos(t *testing.T) {
 	c := NewKVCache(toyCacheConfig(), 5)
 
-	first, _ := FromSlice([]float32{1, 2}, 1, 2)
-	firstV, _ := FromSlice([]float32{3, 4}, 1, 2)
-	c.SetKV(0, 0, first, firstV)
+	k0, v0 := toyKV(t, []float32{1, 2, 3, 4}, []float32{0, 0, 0, 0})
+	c.SetKV(0, 0, k0, v0)
 
-	second, _ := FromSlice([]float32{5, 6}, 1, 2)
-	secondV, _ := FromSlice([]float32{7, 8}, 1, 2)
-	c.SetKV(0, 1, second, secondV)
+	k1, v1 := toyKV(t, []float32{5, 6, 7, 8}, []float32{0, 0, 0, 0})
+	c.SetKV(0, 1, k1, v1)
 
 	c.Advance(2)
-	gotK := c.GetK(0)
+	got := c.GetK(0)
 
-	assert.Equal(t, []int{2, 2}, gotK.Shape, "two live rows")
-	assert.Equal(t, float32(1), gotK.At(0, 0), "row 0 survived the second write")
-	assert.Equal(t, float32(5), gotK.At(1, 0), "row 1 holds the second key")
+	assert.Equal(t, []int{2, 2, 2}, got.Shape, "two live tokens")
+	assert.Equal(t, float32(1), got.At(0, 0, 0), "token 0 survived the second write")
+	assert.Equal(t, float32(5), got.At(0, 1, 0), "token 1, head 0")
+	assert.Equal(t, float32(7), got.At(1, 1, 0), "token 1, head 1")
 }
 
-// Prefill writes T rows in one call.
-func TestKVCacheSetManyRows(t *testing.T) {
+// Only the first n positions are visible; the unwritten tail is zeros, and a zero
+// score gets real weight under softmax.
+func TestKVCacheHidesUnwrittenPositions(t *testing.T) {
 	c := NewKVCache(toyCacheConfig(), 5)
+	k, v := toyKV(t, []float32{1, 2, 3, 4}, []float32{0, 0, 0, 0})
 
-	k, _ := FromSlice([]float32{1, 2, 3, 4, 5, 6}, 3, 2)
-	v, _ := FromSlice([]float32{7, 8, 9, 10, 11, 12}, 3, 2)
-
-	c.Advance(3)
-	c.SetKV(2, 0, k, v)
-
-	gotK := c.GetK(2)
-	gotV := c.GetV(2)
-
-	assert.Equal(t, []int{3, 2}, gotK.Shape, "three live rows")
-	assert.Equal(t, float32(5), gotK.At(2, 0), "last key row")
-	assert.Equal(t, float32(12), gotV.At(2, 1), "last value row")
-}
-
-// The getters return views, so the unwritten tail of the buffer is never visible.
-// Those rows are zeros, and a zero score gets real weight under softmax.
-func TestKVCacheHidesUnwrittenRows(t *testing.T) {
-	c := NewKVCache(toyCacheConfig(), 5)
-
-	k, _ := FromSlice([]float32{1, 2}, 1, 2)
-	v, _ := FromSlice([]float32{3, 4}, 1, 2)
 	c.Advance(1)
 	c.SetKV(0, 0, k, v)
 
-	assert.Equal(t, []int{1, 2}, c.GetK(0).Shape, "1 of 5 rows live, not 5")
+	assert.Equal(t, []int{2, 1, 2}, c.GetK(0).Shape, "1 of 5 positions live, not 5")
 }
 
-// Strides come from the parent, so K rows are strided -- V sits between them.
+// The getters are views. Slicing the token axis -- an inner axis -- keeps the gap
+// between head blocks, so the row pitch stays maxT*headDim.
 func TestKVCacheGettersAreViews(t *testing.T) {
 	c := NewKVCache(toyCacheConfig(), 5)
 	c.Advance(2)
@@ -119,24 +140,24 @@ func TestKVCacheGettersAreViews(t *testing.T) {
 	gotK := c.GetK(0)
 	gotV := c.GetV(0)
 
-	assert.Equal(t, []int{4, 1}, gotK.Strides, "row pitch is 2*kvDim, not kvDim")
-	assert.Equal(t, 0, gotK.Offset, "K starts at column 0")
-	assert.Equal(t, 2, gotV.Offset, "V starts at column kvDim")
-	assert.Same(t, &c.layers[0].Data[0], &gotK.Data[0], "shares the cache's backing array")
+	assert.Equal(t, []int{10, 2, 1}, gotK.Strides, "head stride is maxT*headDim, not n*headDim")
+	assert.Equal(t, 0, gotK.Offset, "starts at head 0, token 0")
+	assert.Same(t, &c.k[0].Data[0], &gotK.Data[0], "shares the cache's K buffer")
+	assert.Same(t, &c.v[0].Data[0], &gotV.Data[0], "shares the cache's V buffer")
+	assert.NotSame(t, &gotK.Data[0], &gotV.Data[0], "K and V are separate buffers")
 }
 
 // Layers are independent: writing one must not touch another.
 func TestKVCacheLayersAreIndependent(t *testing.T) {
 	c := NewKVCache(toyCacheConfig(), 5)
+	k, v := toyKV(t, []float32{1, 2, 3, 4}, []float32{5, 6, 7, 8})
 
-	k, _ := FromSlice([]float32{1, 2}, 1, 2)
-	v, _ := FromSlice([]float32{3, 4}, 1, 2)
 	c.Advance(1)
 	c.SetKV(1, 0, k, v)
 
-	assert.Equal(t, float32(1), c.GetK(1).At(0, 0), "layer 1 was written")
-	assert.Equal(t, float32(0), c.GetK(0).At(0, 0), "layer 0 untouched")
-	assert.Equal(t, float32(0), c.GetK(2).At(0, 0), "layer 2 untouched")
+	assert.Equal(t, float32(1), c.GetK(1).At(0, 0, 0), "layer 1 was written")
+	assert.Equal(t, float32(0), c.GetK(0).At(0, 0, 0), "layer 0 untouched")
+	assert.Equal(t, float32(0), c.GetK(2).At(0, 0, 0), "layer 2 untouched")
 }
 
 // n is shared by every layer, so it advances once per pass and not once per layer.
@@ -145,8 +166,7 @@ func TestKVCacheAdvanceIsPerPassNotPerLayer(t *testing.T) {
 
 	pos := c.N()
 	for l := 0; l < 3; l++ {
-		k, _ := FromSlice([]float32{1, 2}, 1, 2)
-		v, _ := FromSlice([]float32{3, 4}, 1, 2)
+		k, v := toyKV(t, []float32{1, 2, 3, 4}, []float32{5, 6, 7, 8})
 		c.SetKV(l, pos, k, v)
 	}
 	c.Advance(1)
@@ -156,11 +176,9 @@ func TestKVCacheAdvanceIsPerPassNotPerLayer(t *testing.T) {
 
 func TestKVCacheRejectsOverflow(t *testing.T) {
 	c := NewKVCache(toyCacheConfig(), 2)
+	k, v := toyKV(t, []float32{1, 2, 3, 4}, []float32{5, 6, 7, 8})
 
-	k, _ := FromSlice([]float32{1, 2}, 1, 2)
-	v, _ := FromSlice([]float32{3, 4}, 1, 2)
-
-	assert.Panics(t, func() { c.SetKV(0, 2, k, v) }, "row 2 is past maxT 2")
+	assert.Panics(t, func() { c.SetKV(0, 2, k, v) }, "position 2 is past maxT 2")
 
 	c.Advance(2)
 	assert.Panics(t, func() { c.Advance(1) }, "advancing past maxT")
@@ -169,10 +187,10 @@ func TestKVCacheRejectsOverflow(t *testing.T) {
 func TestKVCacheRejectsWrongWidth(t *testing.T) {
 	c := NewKVCache(toyCacheConfig(), 5)
 
-	wide, _ := FromSlice([]float32{1, 2, 3, 4}, 1, 4) // kvDim is 2, not 4
-	v, _ := FromSlice([]float32{3, 4}, 1, 2)
+	narrow, _ := FromSlice([]float32{1, 2}, 1, 2) // kvDim is 4
+	v, _ := FromSlice([]float32{1, 2, 3, 4}, 1, 4)
 
-	assert.Panics(t, func() { c.SetKV(0, 0, wide, v) }, "k is the wrong width")
+	assert.Panics(t, func() { c.SetKV(0, 0, narrow, v) }, "k is the wrong width")
 }
 
 func TestKVCacheRejectsBadLayer(t *testing.T) {
@@ -183,9 +201,8 @@ func TestKVCacheRejectsBadLayer(t *testing.T) {
 
 func TestKVCacheReset(t *testing.T) {
 	c := NewKVCache(toyCacheConfig(), 5)
+	k, v := toyKV(t, []float32{1, 2, 3, 4}, []float32{5, 6, 7, 8})
 
-	k, _ := FromSlice([]float32{1, 2}, 1, 2)
-	v, _ := FromSlice([]float32{3, 4}, 1, 2)
 	c.Advance(1)
 	c.SetKV(0, 0, k, v)
 	assert.Equal(t, 1, c.N(), "one token cached")
@@ -193,7 +210,7 @@ func TestKVCacheReset(t *testing.T) {
 	c.Reset()
 
 	assert.Equal(t, 0, c.N(), "sequence dropped")
-	assert.Equal(t, []int{0, 2}, c.GetK(0).Shape, "no live rows to read")
+	assert.Equal(t, []int{2, 0, 2}, c.GetK(0).Shape, "no live positions to read")
 }
 
 // The scenario Reset exists for: Advance ran, then a layer died partway through the
@@ -204,47 +221,40 @@ func TestKVCacheResetAfterPartialPass(t *testing.T) {
 	pos := c.N()
 	c.Advance(1)
 
-	k, _ := FromSlice([]float32{1, 2}, 1, 2)
-	v, _ := FromSlice([]float32{3, 4}, 1, 2)
+	k, v := toyKV(t, []float32{1, 2, 3, 4}, []float32{5, 6, 7, 8})
 	c.SetKV(0, pos, k, v) // layer 0 written, then "layer 1 panics"
 
-	// Inconsistent: n says a token is cached, but layers 1 and 2 hold zeros that
-	// GetK would report as a real key.
-	assert.Equal(t, 1, c.N(), "n advanced")
-	assert.Equal(t, []int{1, 2}, c.GetK(2).Shape, "layer 2 exposes an unwritten row")
-	assert.Equal(t, float32(0), c.GetK(2).At(0, 0), "which is zeros")
+	assert.Equal(t, []int{2, 1, 2}, c.GetK(2).Shape, "layer 2 exposes an unwritten position")
+	assert.Equal(t, float32(0), c.GetK(2).At(0, 0, 0), "which is zeros")
 
 	c.Reset()
-	assert.Equal(t, []int{0, 2}, c.GetK(2).Shape, "nothing exposed any more")
+	assert.Equal(t, []int{2, 0, 2}, c.GetK(2).Shape, "nothing exposed any more")
 }
 
 // Reset only moves n; it does not scrub the buffers, because nothing can read past n.
 func TestKVCacheResetLeavesBuffersAlone(t *testing.T) {
 	c := NewKVCache(toyCacheConfig(), 5)
+	k, v := toyKV(t, []float32{1, 2, 3, 4}, []float32{5, 6, 7, 8})
 
-	k, _ := FromSlice([]float32{1, 2}, 1, 2)
-	v, _ := FromSlice([]float32{3, 4}, 1, 2)
 	c.SetKV(0, 0, k, v)
 	c.Reset()
 
-	assert.Equal(t, float32(1), c.layers[0].Data[0], "the bytes are still there")
-	assert.Equal(t, []int{0, 2}, c.GetK(0).Shape, "but unreachable through the getter")
+	assert.Equal(t, float32(1), c.k[0].Data[0], "the bytes are still there")
+	assert.Equal(t, []int{2, 0, 2}, c.GetK(0).Shape, "but unreachable through the getter")
 }
 
-// After a Reset the cache is usable again from position 0, overwriting the old rows.
+// After a Reset the cache is usable again from position 0, overwriting the old data.
 func TestKVCacheReusableAfterReset(t *testing.T) {
 	c := NewKVCache(toyCacheConfig(), 5)
 
-	old, _ := FromSlice([]float32{1, 2}, 1, 2)
-	oldV, _ := FromSlice([]float32{3, 4}, 1, 2)
+	old, oldV := toyKV(t, []float32{1, 2, 3, 4}, []float32{5, 6, 7, 8})
 	c.Advance(1)
 	c.SetKV(0, 0, old, oldV)
 	c.Reset()
 
-	fresh, _ := FromSlice([]float32{9, 9}, 1, 2)
-	freshV, _ := FromSlice([]float32{8, 8}, 1, 2)
+	fresh, freshV := toyKV(t, []float32{9, 9, 9, 9}, []float32{8, 8, 8, 8})
 	c.Advance(1)
 	c.SetKV(0, 0, fresh, freshV)
 
-	assert.Equal(t, float32(9), c.GetK(0).At(0, 0), "the new sequence overwrote the old")
+	assert.Equal(t, float32(9), c.GetK(0).At(0, 0, 0), "the new sequence overwrote the old")
 }
