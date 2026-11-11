@@ -184,8 +184,7 @@ func rmsNormRow(out, x, w []float32, eps float32) {
 // Both operands must be contiguous. rmsNormRow takes plain []float32 and walks it
 // one element at a time, which can only express a stride of 1; a transposed or
 // column-sliced view has gaps that a slice cannot represent, so handing one over
-// would normalize the wrong numbers rather than fail. Call Contiguous() first if
-// that is what you have.
+// would normalize the wrong numbers rather than fail.
 func rmsNorm(x, w *Tensor, eps float32) *Tensor {
 	if x.Rank() != 2 {
 		panic(fmt.Sprintf("rmsNorm: x must be rank 2 [seq, dim], got shape %v", x.Shape))

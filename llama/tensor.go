@@ -208,30 +208,6 @@ func (t *Tensor) IsContiguous() bool {
 	return true
 }
 
-// Contiguous returns a tensor with row-major strides, copying only when needed.
-// When the receiver is already contiguous it is returned as-is, so the result is
-// not guaranteed to be independent memory.
-// func (t *Tensor) Contiguous() *Tensor {
-// 	if t.IsContiguous() {
-// 		return t
-// 	}
-// 	out := NewTensor(t.Shape...)
-// 	idx := make([]int, len(t.Shape))
-// 	for i := range out.Data {
-// 		out.Data[i] = t.Data[t.address(idx)]
-// 		// Odometer over the index tuple, rightmost axis moving fastest, which is the
-// 		// same order as out's own contiguous layout.
-// 		for axis := len(idx) - 1; axis >= 0; axis-- {
-// 			idx[axis]++
-// 			if idx[axis] < t.Shape[axis] {
-// 				break
-// 			}
-// 			idx[axis] = 0
-// 		}
-// 	}
-// 	return out
-// }
-
 // Reshape reinterprets the same elements under a new shape, sharing Data.
 //
 // It is only valid on a contiguous tensor: for a transposed or strided view, the
@@ -240,7 +216,7 @@ func (t *Tensor) IsContiguous() bool {
 // error, so the cost of a copy is always something the caller asked for.
 func (t *Tensor) Reshape(shape ...int) (*Tensor, error) {
 	if !t.IsContiguous() {
-		return nil, fmt.Errorf("Reshape: tensor is not contiguous (shape %v, strides %v); call Contiguous() first", t.Shape, t.Strides)
+		return nil, fmt.Errorf("Reshape: tensor is not contiguous (shape %v, strides %v)", t.Shape, t.Strides)
 	}
 	if product(shape) != product(t.Shape) {
 		return nil, fmt.Errorf("Reshape: shape %v has %d elements but %v has %d", shape, product(shape), t.Shape, product(t.Shape))
