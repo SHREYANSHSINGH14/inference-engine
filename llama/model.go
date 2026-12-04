@@ -9,10 +9,9 @@ import (
 	"path/filepath"
 )
 
-// defaultMaxSeqLen caps the KV cache. Config.MaxSeqLen is 8192, which would be
-// 30 layers * 8192 rows * 384 floats * 4 bytes = 377 MB on top of the 540 MB of
-// weights. This should become a flag once it matters.
-const defaultMaxSeqLen = 512
+// DefaultMaxSeqLen is a sensible maxT for NewKVCache. Config.MaxSeqLen is 8192,
+// which would be 377 MB of cache per sequence on top of the 540 MB of weights.
+const DefaultMaxSeqLen = 512
 
 type Model interface {
 	Infer(context.Context) error
@@ -30,9 +29,10 @@ type LlamaForCausalLM struct {
 	// by name. Keeping it a map for now because the names are what the forward pass
 	// already reaches for.
 	weights map[string]*Tensor
-	// Per-sequence state, parked on the model for now. This ties one model to one
-	// sequence; moving it out is what makes concurrent requests possible.
-	kv *KVCache
+
+	// Deliberately no KV cache here. The model is weights only, read-only after
+	// load, so one model can serve any number of sequences. Each sequence owns its
+	// own *KVCache and passes it into Forward.
 }
 
 func NewLlamaForCausalLM(modelDir string) *LlamaForCausalLM {
@@ -41,7 +41,6 @@ func NewLlamaForCausalLM(modelDir string) *LlamaForCausalLM {
 	return &LlamaForCausalLM{
 		c:       config,
 		weights: weights,
-		kv:      NewKVCache(config, defaultMaxSeqLen),
 	}
 }
 

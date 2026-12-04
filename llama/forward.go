@@ -9,15 +9,20 @@ import "fmt"
 // rest. The caller owns the loop and decides when to stop, which keeps this a single
 // testable step and keeps printing out of the engine.
 //
+// cache is the sequence's own state: every earlier token's keys and values, and so
+// the position this pass starts at. It is a parameter rather than a field so the
+// model stays shared and read-only -- two sequences are two caches against one
+// model. Forward writes this pass's tokens into it and advances it.
+//
 // The sampler is a parameter rather than a field because which token to pick is the
 // caller's policy, not the model's. Greedy is a Sampler with Temperature 0.
-func (m *LlamaForCausalLM) Forward(tokens []int, s *Sampler) int {
+func (m *LlamaForCausalLM) Forward(cache *KVCache, tokens []int, s *Sampler) int {
 	x, err := m.embedTokens(tokens)
 	if err != nil {
 		panic(err)
 	}
 
-	x = m.Infer(x)
+	x = m.Infer(cache, x)
 
 	scores, err := m.logits(x)
 	if err != nil {

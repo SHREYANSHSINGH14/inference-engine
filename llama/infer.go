@@ -7,7 +7,8 @@ import (
 )
 
 // Infer runs the stack of decoder layers over x [T, dim] and applies the final
-// norm, returning [T, dim].
+// norm, returning [T, dim]. cache is the sequence being extended: x's rows are
+// written into it at the next free positions, and attention reads all of it.
 //
 // x comes in as the embedding rows for the T token IDs and comes out as the
 // hidden state the classifier reads. Every block has the same shape in and out,
@@ -15,21 +16,21 @@ import (
 //
 // What is not here yet: turning token IDs into x, and turning the result into
 // per-token logits. Both sit outside this function.
-func (m *LlamaForCausalLM) Infer(x *Tensor) *Tensor {
+func (m *LlamaForCausalLM) Infer(cache *KVCache, x *Tensor) *Tensor {
 	// pos is the absolute position of x's first row, read ONCE before anything
 	// writes. All 30 layers need the same value, and the three places that care --
 	// rope on q, rope on k, and the causal mask -- must agree exactly.
-	pos := m.kv.N()
+	pos := cache.N()
 
 	// Advance once per pass, not once per layer: every layer writes the same rows,
 	// so advancing inside Block would move n by 30*T. Doing it before the loop is
 	// also what lets GetK/GetV see the rows this pass is about to write.
-	m.kv.Advance(x.Shape[0])
+	cache.Advance(x.Shape[0])
 
 	// 30 identical blocks, each one reading the previous one's output
 	blockCount := m.Config().NLayers
 	for i := 0; i < blockCount; i++ {
-		m.Block(x, i, pos)
+		m.Block(cache, x, i, pos)
 	}
 
 	// final norm, with model.norm.weight -- one for the whole model rather than
@@ -57,7 +58,7 @@ func (m *LlamaForCausalLM) Infer(x *Tensor) *Tensor {
 //
 // For SmolLM2 the shapes are dim 576, 9 query heads and 3 kv heads of head_dim 64,
 // and an MLP inner width of 1536.
-func (m *LlamaForCausalLM) Block(x *Tensor, blockIdx, pos int) *Tensor {
+func (m *LlamaForCausalLM) Block(cache *KVCache, x *Tensor, blockIdx, pos int) *Tensor {
 	// --- the nine weights for this layer -------------------------------------
 	// Looked up by name in the weights loaded once at startup. A map lookup per
 	// weight per layer is cheap next to the matmuls, but resolving them to struct
@@ -105,14 +106,14 @@ func (m *LlamaForCausalLM) Block(x *Tensor, blockIdx, pos int) *Tensor {
 	// Store k and v AFTER rope, at this token's absolute position. A key is rotated
 	// exactly once, on the way in; everything already cached keeps the angle it was
 	// written with and is never touched again.
-	m.kv.SetKV(blockIdx, pos, k, v)
+	cache.SetKV(blockIdx, pos, k, v)
 
 	// Attend over the whole cache rather than over the k and v just computed. During
 	// decode those are a single row while the cache holds every earlier token -- that
 	// is the entire point. Both come back as [NKVHeads, n, head_dim] views, nothing
 	// copied.
-	cachedK := m.kv.GetK(blockIdx)
-	cachedV := m.kv.GetV(blockIdx)
+	cachedK := cache.GetK(blockIdx)
+	cachedV := cache.GetV(blockIdx)
 
 	// scores, scale, mask, softmax, weighted v, and the heads concatenated back
 	// together                                                 -> [T, 576]

@@ -71,6 +71,7 @@ func main() {
 	temp := flag.Float64("temp", 6, "sampling temperature; 0 is greedy and reproducible")
 	topK := flag.Int("topk", 40, "restrict sampling to the K highest-scoring tokens; 0 is the whole vocabulary")
 	seed := flag.Int64("seed", 1, "RNG seed, so a sampled run can be reproduced")
+	ctx := flag.Int("ctx", llama.DefaultMaxSeqLen, "context size in tokens: the most a sequence can hold, prompt and output together (~47 KB of cache per token)")
 	flag.Parse()
 
 	fmt.Printf("Loading model from %s...\n", *modelDir)
@@ -80,6 +81,13 @@ func main() {
 
 	if *showConfig {
 		printConfig(model.Config())
+	}
+
+	// RoPE was trained up to max_position_embeddings; positions past that are
+	// angles the model never saw.
+	if *ctx < 1 || *ctx > model.Config().MaxSeqLen {
+		fmt.Fprintf(os.Stderr, "error: -ctx %d outside [1, %d]\n", *ctx, model.Config().MaxSeqLen)
+		os.Exit(1)
 	}
 
 	tokens, err := parseTokens(*tokensArg, model.Config().VocabSize)
@@ -109,13 +117,23 @@ func main() {
 	printed := vocab.decode(tokens)
 	fmt.Print(printed)
 
-	// Greedy generation: feed everything so far, take the argmax, append, repeat.
-	//
-	// There is no KV cache yet, so every step re-runs the whole prompt from scratch.
-	// Step n does n tokens of work, which makes the whole loop quadratic. A cache
-	// turns each step back into one token of work.
+	// The model holds only weights; each conversation's cache lives in the session
+	// store. The CLI runs one conversation, so one session ID. A second ID would be
+	// a second, independent conversation against the same model.
+	sessions := llama.NewSessions(model.Config(), *ctx)
+	const sessionID = "cli"
+	defer sessions.End(sessionID)
+	cache := sessions.Get(sessionID)
+
 	eos := model.Config().EOSTokenID
 	promptLen := len(tokens)
+
+	// The prompt plus every generated token but the last goes into the cache.
+	// Checked up front so a long prompt is an error here, not a panic mid-run.
+	if promptLen+*maxNew-1 > *ctx {
+		fmt.Fprintf(os.Stderr, "error: %d prompt tokens + -max %d does not fit in -ctx %d\n", promptLen, *maxNew, *ctx)
+		os.Exit(1)
+	}
 
 	// Which token to pick is the CLI's policy, not the engine's, so the sampler is
 	// built here and handed in. Temperature 0 means greedy, which never touches the
@@ -131,7 +149,7 @@ func main() {
 	fwdStart := time.Now()
 	stopped := ""
 	for len(tokens)-promptLen < *maxNew {
-		pred := model.Forward(feed, sampler)
+		pred := model.Forward(cache, feed, sampler)
 
 		if pred == eos {
 			stopped = fmt.Sprintf("end-of-text token %d", eos)
