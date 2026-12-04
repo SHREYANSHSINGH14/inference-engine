@@ -3,8 +3,10 @@
 # source. Fetch it with:
 #
 #   git clone https://huggingface.co/HuggingFaceTB/SmolLM2-135M
+#   git clone https://huggingface.co/HuggingFaceTB/SmolLM2-135M-Instruct   (for -chat)
 #
 SmolLM2-135M/
+SmolLM2-135M-Instruct/
 
 # Third-party source kept locally to read, not to redistribute:
 #   reference/yalm                     -- another from-scratch engine, its own repo

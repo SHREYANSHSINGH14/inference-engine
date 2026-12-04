@@ -72,7 +72,24 @@ func main() {
 	topK := flag.Int("topk", 40, "restrict sampling to the K highest-scoring tokens; 0 is the whole vocabulary")
 	seed := flag.Int64("seed", 1, "RNG seed, so a sampled run can be reproduced")
 	ctx := flag.Int("ctx", llama.DefaultMaxSeqLen, "context size in tokens: the most a sequence can hold, prompt and output together (~47 KB of cache per token)")
+	chat := flag.Bool("chat", false, "interactive chat; unless set explicitly, -model becomes SmolLM2-135M-Instruct, -temp 0.2 and -max 200")
 	flag.Parse()
+
+	// Chat needs the instruct model and calmer sampling than the one-shot defaults.
+	// Only flags the user did NOT pass are changed, so -chat -temp 0 still works.
+	if *chat {
+		set := map[string]bool{}
+		flag.Visit(func(f *flag.Flag) { set[f.Name] = true })
+		if !set["model"] {
+			*modelDir = filepath.Join(repoRoot(), "SmolLM2-135M-Instruct")
+		}
+		if !set["temp"] {
+			*temp = 0.2
+		}
+		if !set["max"] {
+			*maxNew = 200
+		}
+	}
 
 	fmt.Printf("Loading model from %s...\n", *modelDir)
 	loadStart := time.Now()
@@ -83,6 +100,12 @@ func main() {
 		printConfig(model.Config())
 	}
 
+	tok, err := llama.LoadTokenizer(*modelDir)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
+		os.Exit(1)
+	}
+
 	// RoPE was trained up to max_position_embeddings; positions past that are
 	// angles the model never saw.
 	if *ctx < 1 || *ctx > model.Config().MaxSeqLen {
@@ -90,14 +113,12 @@ func main() {
 		os.Exit(1)
 	}
 
-	tokens, err := parseTokens(*tokensArg, model.Config().VocabSize)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "error:", err)
-		os.Exit(1)
+	if *chat {
+		runChat(model, tok, llama.NewSampler(*temp, *topK, *seed), *maxNew, *ctx)
+		return
 	}
 
-	// vocab.json is only needed to render the IDs as text; the engine never sees it.
-	vocab, err := loadVocab(*modelDir)
+	tokens, err := parseTokens(*tokensArg, model.Config().VocabSize)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
 		os.Exit(1)
@@ -114,7 +135,7 @@ func main() {
 	// because decode works in raw bytes and a single token can carry only part of a
 	// multi-byte UTF-8 character. The terminal assembles the character once the rest
 	// of its bytes arrive.
-	printed := vocab.decode(tokens)
+	printed := tok.Decode(tokens)
 	fmt.Print(printed)
 
 	// The model holds only weights; each conversation's cache lives in the session
@@ -157,7 +178,7 @@ func main() {
 		}
 
 		tokens = append(tokens, pred)
-		text := vocab.decode(tokens)
+		text := tok.Decode(tokens)
 		fmt.Print(text[len(printed):])
 		printed = text
 
@@ -181,7 +202,7 @@ func main() {
 	fmt.Printf("sampling   : temp %.2f  topk %d  seed %d\n", *temp, *topK, *seed)
 	fmt.Printf("stopped    : %s\n", stopped)
 	fmt.Printf("all ids    : %s\n", joinInts(tokens))
-	fmt.Printf("full text  : %q\n", vocab.decode(tokens))
+	fmt.Printf("full text  : %q\n", tok.Decode(tokens))
 	fmt.Printf("generated  : %d token(s) in %s  (%s/tok, %.2f tok/s)\n",
 		generated, elapsed.Round(time.Millisecond), perTok.Round(time.Millisecond),
 		float64(generated)/elapsed.Seconds())
