@@ -56,27 +56,41 @@ func (m *LlamaForCausalLM) Infer(cache *KVCache, x *Tensor) *Tensor {
 //	attention branch:    norm -> q/k/v -> RoPE -> grouped attention -> o_proj -> +x
 //	feedforward branch:  norm -> gate/up -> SwiGLU -> down_proj -> +x
 //
+// The layer is split into three parts at the one place where rows stop being
+// independent. Every op in parts 1 and 3 -- norms, projections, SwiGLU, residual
+// adds -- computes row r from row r alone. Only attention (part 2) makes a row read
+// other rows, through the KV cache. That boundary is what continuous batching will
+// cut along: rows from several sessions can share parts 1 and 3, and only part 2
+// has to know which rows belong to which session.
+//
+//	part 1  blockProject      x            -> q, k, v        per row
+//	part 2  blockAttend       q, k, v      -> o              per session
+//	part 3  blockOutput       o, x         -> x (in place)   per row
+//
 // For SmolLM2 the shapes are dim 576, 9 query heads and 3 kv heads of head_dim 64,
 // and an MLP inner width of 1536.
 func (m *LlamaForCausalLM) Block(cache *KVCache, x *Tensor, blockIdx, pos int) *Tensor {
-	// --- the nine weights for this layer -------------------------------------
+	q, k, v := m.blockProject(x, blockIdx)
+	o := m.blockAttend(cache, q, k, v, blockIdx, pos)
+	return m.blockOutput(x, o, blockIdx)
+}
+
+// blockProject is part 1: the attention pre-norm and the q/k/v projections.
+//
+// It returns q [T, 576], k [T, 192] and v [T, 192], all unrotated. RoPE is left to
+// part 2 because it needs each row's absolute position, and position is a property
+// of the session a row belongs to, not of the row's place in x.
+//
+// x is only read. Part 3 adds into the same x, so it must still hold the residual
+// stream as it entered the layer.
+func (m *LlamaForCausalLM) blockProject(x *Tensor, blockIdx int) (q, k, v *Tensor) {
 	// Looked up by name in the weights loaded once at startup. A map lookup per
 	// weight per layer is cheap next to the matmuls, but resolving them to struct
 	// fields at load time is what the design rules ask for.
 	normW := m.weight(inputLayerNormKey(blockIdx))
 	qProjW := m.weight(qProjKey(blockIdx))
-
 	kProjW := m.weight(kProjKey(blockIdx))
-
 	vProjW := m.weight(vProjKey(blockIdx))
-
-	oProjW := m.weight(oProjKey(blockIdx))
-	postNormW := m.weight(postAttentionLayerNormKey(blockIdx))
-	gateProjW := m.weight(gateProjKey(blockIdx))
-	downProjW := m.weight(downProjKey(blockIdx))
-	upProjW := m.weight(upProjKey(blockIdx))
-
-	// --- attention branch ----------------------------------------------------
 
 	// attention pre-norm, with input_layernorm.weight          -> a [T, 576]
 	//
@@ -88,10 +102,22 @@ func (m *LlamaForCausalLM) Block(cache *KVCache, x *Tensor, blockIdx, pos int) *
 	// q/k/v projections. Weights are stored [out, in], so .T() reads them as
 	// [in, out] with no copy.
 	//   q -> [T, 576] = 9 heads x 64      k, v -> [T, 192] = 3 heads x 64
-	q := MatMul(a, qProjW.T())
-	k := MatMul(a, kProjW.T())
-	v := MatMul(a, vProjW.T())
+	q = MatMul(a, qProjW.T())
+	k = MatMul(a, kProjW.T())
+	v = MatMul(a, vProjW.T())
+	return q, k, v
+}
 
+// blockAttend is part 2: RoPE, the KV cache write, and grouped attention, for the
+// rows of ONE session. q, k, v are that session's rows from part 1, and pos is the
+// absolute position of their first row in that session's sequence.
+//
+// It returns o [T, 576], a NEW contiguous tensor with Offset 0: the heads already
+// concatenated, rows back to back in token order. That layout is what lets several
+// sessions' outputs be joined along the token axis by appending their Data.
+//
+// q and k are rotated IN PLACE.
+func (m *LlamaForCausalLM) blockAttend(cache *KVCache, q, k, v *Tensor, blockIdx, pos int) *Tensor {
 	// head_dim is the same 64 for q and k even though their widths differ: q is
 	// NHeads*head_dim wide and k is NKVHeads*head_dim wide. rope walks the rows
 	// itself, starting from position 0 for a prompt run from the beginning.
@@ -117,7 +143,20 @@ func (m *LlamaForCausalLM) Block(cache *KVCache, x *Tensor, blockIdx, pos int) *
 
 	// scores, scale, mask, softmax, weighted v, and the heads concatenated back
 	// together                                                 -> [T, 576]
-	o := m.attention(q, cachedK, cachedV, pos)
+	return m.attention(q, cachedK, cachedV, pos)
+}
+
+// blockOutput is part 3: o_proj and the attention residual, then the whole
+// feedforward branch and its residual. x is updated IN PLACE and returned.
+//
+// x must be the same tensor that went into part 1, untouched since: both residual
+// adds accumulate into it.
+func (m *LlamaForCausalLM) blockOutput(x, o *Tensor, blockIdx int) *Tensor {
+	oProjW := m.weight(oProjKey(blockIdx))
+	postNormW := m.weight(postAttentionLayerNormKey(blockIdx))
+	gateProjW := m.weight(gateProjKey(blockIdx))
+	downProjW := m.weight(downProjKey(blockIdx))
+	upProjW := m.weight(upProjKey(blockIdx))
 
 	// o_proj over the concatenated heads                       -> [T, 576]
 	out := MatMul(o, oProjW.T())
