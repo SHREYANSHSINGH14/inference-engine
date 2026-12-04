@@ -1,16 +1,9 @@
 package llama
 
-// Config mirrors the fields of SmolLM2-135M/config.json that the engine actually
-// needs. The training-only leftovers in that file (attention_dropout,
-// initializer_range, pretraining_tp) and the pure metadata (model_type,
-// is_llama_config, transformers_version, use_cache) are deliberately absent:
-// unmarshalling ignores JSON keys with no matching field.
-//
-// Each comment below gives the value this model ships with, so the struct doubles
-// as a reference for the numbers you should expect after loading.
+// Config mirrors the fields of config.json the engine needs; comments give SmolLM2's values.
+// Details: docs/llama/config.md#config
 type Config struct {
-	// ["LlamaForCausalLM"] - which Python class defines the forward pass. Keep it
-	// so loading can refuse a model this engine wasn't written for.
+	// ["LlamaForCausalLM"] - which Python class defines the forward pass
 	Architectures []string `json:"architectures"`
 
 	// Shapes.
@@ -43,6 +36,7 @@ type Config struct {
 	DataStart int64                  // where the raw-bytes section of model.safetensors begins, so LayerHeader.DataOffsets can be resolved
 }
 
+// LayerHeader is one tensor's entry in the safetensors header.
 type LayerHeader struct {
 	Dtype       string   `json:"dtype"` // "bfloat16" - how weights are stored on disk
 	Shape       []int    `json:"shape"` // [576, 1536] - shape of the weight matrix

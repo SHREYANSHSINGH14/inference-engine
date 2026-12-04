@@ -8,12 +8,7 @@ import (
 )
 
 // Safetensors keys for a Llama-family checkpoint in HuggingFace layout.
-//
-// Load-time only. The loader resolves each of these to a tensor exactly once and
-// stores the result in a struct field, so none of it runs in the token loop.
-//
-// The names match model.safetensors verbatim, which is what lets you grep any one
-// of them straight into header.json.
+// Details: docs/llama/utils.md#safetensors-keys
 
 // Model-level tensors, which carry no layer index.
 const (
@@ -59,13 +54,8 @@ func vProjKey(l int) string {
 	return fmt.Sprintf("model.layers.%d.self_attn.v_proj.weight", l)
 }
 
-// readTensor reads one tensor out of an open safetensors file and decodes it into a
-// new contiguous Tensor. One call per entry in the header map, so 272 calls for
-// SmolLM2.
-//
-// dataStart is where the raw-bytes section begins: 8 bytes of header length plus the
-// header JSON itself. LayerHeader.DataOffsets are relative to that point rather than
-// to the start of the file, so every read has to be rebased onto it.
+// readTensor reads one BF16 tensor from a safetensors file into a new float32 Tensor.
+// Details: docs/llama/utils.md#readtensor
 func readTensor(f *os.File, dataStart int64, info LayerHeader) (*Tensor, error) {
 	if info.Dtype != "BF16" {
 		return nil, fmt.Errorf("readTensor: dtype %q is not supported, only BF16", info.Dtype)
@@ -85,9 +75,7 @@ func readTensor(f *os.File, dataStart int64, info LayerHeader) (*Tensor, error) 
 
 	out := NewTensor(info.Shape...)
 	for i := 0; i < n; i++ {
-		// bf16 is literally the top 16 bits of a float32: same sign bit, same 8-bit
-		// exponent, mantissa truncated to 7 bits. Widening is therefore a shift, not a
-		// conversion -- append 16 zero mantissa bits and the value is exact.
+		// bf16 is the top 16 bits of a float32, so widening is an exact shift
 		bits := uint32(binary.LittleEndian.Uint16(raw[i*2:])) << 16
 		out.Data[i] = math.Float32frombits(bits)
 	}

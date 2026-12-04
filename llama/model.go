@@ -9,32 +9,24 @@ import (
 	"path/filepath"
 )
 
-// DefaultMaxSeqLen is a sensible maxT for NewKVCache. Config.MaxSeqLen is 8192,
-// which would be 377 MB of cache per sequence on top of the 540 MB of weights.
+// DefaultMaxSeqLen is a sensible maxT for NewKVCache (8192 would be 377 MB/sequence).
+// Details: docs/llama/model.md#defaultmaxseqlen
 const DefaultMaxSeqLen = 512
 
 type Model interface {
 	Infer(context.Context) error
 }
 
+// LlamaForCausalLM is the model: config plus read-only weights, no per-sequence state.
+// Details: docs/llama/model.md#llamaforcausallm
 type LlamaForCausalLM struct {
 	c Config
 
-	// Every tensor in the checkpoint, decoded to float32, keyed by its safetensors
-	// name. Read once at construction and never written to again, so the forward
-	// pass does no file I/O and several requests can share one Model.
-	//
-	// This is the interim home. The real destination is typed Model/Layer structs
-	// with the nine weights per layer as fields, so the hot loop does no map lookup
-	// by name. Keeping it a map for now because the names are what the forward pass
-	// already reaches for.
+	// every checkpoint tensor as float32, by safetensors name; read-only after load
 	weights map[string]*Tensor
-
-	// Deliberately no KV cache here. The model is weights only, read-only after
-	// load, so one model can serve any number of sequences. Each sequence owns its
-	// own *KVCache and passes it into Forward.
 }
 
+// NewLlamaForCausalLM loads config.json and model.safetensors from modelDir.
 func NewLlamaForCausalLM(modelDir string) *LlamaForCausalLM {
 	config := hydrateConfigFromJson(modelDir, "config.json", "model.safetensors")
 	weights := hydrateWeights(filepath.Join(modelDir, "model.safetensors"), config)
@@ -44,11 +36,8 @@ func NewLlamaForCausalLM(modelDir string) *LlamaForCausalLM {
 	}
 }
 
-// weight returns a loaded tensor by its safetensors name.
-//
-// The two-value map lookup matters: a missing key would otherwise hand back a nil
-// *Tensor and the failure would surface somewhere else entirely. A typo in a key
-// builder lands here instead.
+// weight returns a loaded tensor by its safetensors name; panics if missing.
+// Details: docs/llama/model.md#weight
 func (m *LlamaForCausalLM) weight(key string) *Tensor {
 	t, ok := m.weights[key]
 	if !ok {
@@ -58,10 +47,7 @@ func (m *LlamaForCausalLM) weight(key string) *Tensor {
 }
 
 // hydrateWeights reads and decodes every tensor in the checkpoint up front.
-//
-// 272 tensors, 269 MB of bf16 on disk becoming roughly 540 MB of float32 in memory.
-// Fine for a 135M model; a large one would mmap the file and convert inside the
-// kernels instead of materializing everything.
+// Details: docs/llama/model.md#hydrateweights
 func hydrateWeights(weightPath string, config Config) map[string]*Tensor {
 	f, err := os.Open(weightPath)
 	if err != nil {
@@ -83,10 +69,12 @@ func hydrateWeights(weightPath string, config Config) map[string]*Tensor {
 	return weights
 }
 
+// Config returns the parsed config.json.
 func (m *LlamaForCausalLM) Config() Config {
 	return m.c
 }
 
+// hydrateConfigFromJson parses config.json and the safetensors header.
 func hydrateConfigFromJson(modelDir, configFileName, weightFileName string) Config {
 	configJson, err := os.ReadFile(filepath.Join(modelDir, configFileName))
 	if err != nil {
@@ -119,6 +107,7 @@ func hydrateConfigFromJson(modelDir, configFileName, weightFileName string) Conf
 	return config
 }
 
+// hydrateVocabFromJson reads a token -> ID map from a JSON file.
 func hydrateVocabFromJson(modelDir, vocabFileName string) map[string]int {
 	vocabJson, err := os.ReadFile(filepath.Join(modelDir, vocabFileName))
 	if err != nil {

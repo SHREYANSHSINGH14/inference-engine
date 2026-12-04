@@ -9,30 +9,13 @@ import (
 	"unicode"
 )
 
-// Tokenizer converts between text and token IDs for SmolLM2: byte-level BPE, the
-// same scheme as GPT-2, read from the model's tokenizer.json.
-//
-// Encoding runs in four stages, each matching one part of tokenizer.json:
-//
-//  1. special tokens  ("added_tokens")   <|im_start|> etc. are cut out first and
-//     map straight to their IDs; they never go through BPE.
-//  2. pre-tokenize    ("pre_tokenizer")  split the rest into pieces: every digit
-//     alone, then GPT-2's word/number/punctuation/space rule. BPE never merges
-//     across a piece boundary.
-//  3. byte mapping                       each UTF-8 byte of a piece becomes one
-//     printable character (a space becomes 'Ġ'), so every piece is spelled from
-//     the 256 base symbols in the vocabulary.
-//  4. BPE             ("model.merges")   repeatedly join the adjacent pair with the
-//     lowest merge rank, then look the final symbols up in the vocabulary.
-//
-// Decoding is stages 3 and 1 in reverse: look each ID up and map the characters
-// back to bytes.
+// Tokenizer is SmolLM2's byte-level BPE (GPT-2 scheme), read from tokenizer.json.
+// Details: docs/llama/tokenizer.md#tokenizer
 type Tokenizer struct {
 	idOf    map[string]int // byte-level token string -> ID
 	tokenOf []string       // ID -> byte-level token string
 
-	// rank of each merge "a b"; lower merges first, because the merges are listed
-	// in the order training learned them, most frequent first
+	// rank of each merge "a b"; lower merges first
 	rank map[string]int
 
 	// special tokens, matched in the raw text before anything else
@@ -42,6 +25,7 @@ type Tokenizer struct {
 	byteOfRune map[rune]byte
 }
 
+// specialToken is an added token matched verbatim before BPE.
 type specialToken struct {
 	content string
 	id      int
@@ -105,11 +89,11 @@ func (t *Tokenizer) TokenID(s string) (int, bool) {
 }
 
 // Encode turns text into token IDs.
+// Details: docs/llama/tokenizer.md#encode
 func (t *Tokenizer) Encode(text string) []int {
 	var ids []int
 	for len(text) > 0 {
-		// Stage 1: find the earliest special token. Everything before it is ordinary
-		// text; the token itself is one ID.
+		// stage 1: earliest special token; text before it goes through BPE
 		at, sp := len(text), -1
 		for i, s := range t.special {
 			if j := strings.Index(text, s.content); j >= 0 && j < at {
@@ -130,6 +114,7 @@ func (t *Tokenizer) Encode(text string) []int {
 }
 
 // bpe encodes one pre-tokenized piece (stages 3 and 4).
+// Details: docs/llama/tokenizer.md#bpe
 func (t *Tokenizer) bpe(piece string) []int {
 	// Stage 3: one symbol per byte, spelled with the printable stand-in.
 	symbols := make([]string, 0, len(piece))
@@ -137,8 +122,7 @@ func (t *Tokenizer) bpe(piece string) []int {
 		symbols = append(symbols, string(t.runeOfByte[piece[i]]))
 	}
 
-	// Stage 4: find the adjacent pair that was learned earliest, join every
-	// occurrence of it, and repeat until no adjacent pair is a known merge.
+	// stage 4: join the earliest-learned adjacent pair, repeat until none is a merge
 	for len(symbols) > 1 {
 		best, bestRank := "", -1
 		for i := 0; i+1 < len(symbols); i++ {
@@ -168,8 +152,7 @@ func (t *Tokenizer) bpe(piece string) []int {
 	for i, s := range symbols {
 		id, ok := t.idOf[s]
 		if !ok {
-			// Every single byte is in the vocabulary and every merge result is too,
-			// so this means tokenizer.json and this code disagree about the scheme.
+			// tokenizer.json and this code disagree about the scheme
 			panic(fmt.Sprintf("tokenizer: symbol %q not in vocabulary", s))
 		}
 		ids[i] = id
@@ -177,9 +160,8 @@ func (t *Tokenizer) bpe(piece string) []int {
 	return ids
 }
 
-// Decode turns token IDs back into text: look each one up, then map every
-// character back to the byte it stands for. No separator is inserted -- spaces are
-// already inside the tokens, as 'Ġ'.
+// Decode turns token IDs back into text, mapping each character back to its byte.
+// Details: docs/llama/tokenizer.md#decode
 func (t *Tokenizer) Decode(ids []int) string {
 	var out []byte
 	for _, id := range ids {
@@ -195,14 +177,8 @@ func (t *Tokenizer) Decode(ids []int) string {
 	return string(out)
 }
 
-// preTokenize splits text into the pieces BPE runs on (stage 2). Two rules, in the
-// order tokenizer.json lists them:
-//
-//  1. Digits, individual_digits: every digit is its own piece, so "2024" can never
-//     become one token -- numbers are always spelled digit by digit.
-//  2. ByteLevel with GPT-2's pattern, on each piece from rule 1:
-//     's|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+
-//     Go's regexp has no lookahead, so it is written out by hand in splitGPT2.
+// preTokenize splits text into the pieces BPE runs on (stage 2): digits, then GPT-2's rule.
+// Details: docs/llama/tokenizer.md#pretokenize
 func preTokenize(text string) []string {
 	var pieces []string
 	start := 0
@@ -221,8 +197,8 @@ func preTokenize(text string) []string {
 	return pieces
 }
 
-// splitGPT2 applies the GPT-2 pattern. At each position the alternatives are tried
-// in order and the first match wins, exactly as the regex would.
+// splitGPT2 applies the GPT-2 pattern by hand; first matching alternative wins.
+// Details: docs/llama/tokenizer.md#splitgpt2
 func splitGPT2(s string) []string {
 	rs := []rune(s)
 	var out []string
@@ -262,9 +238,7 @@ func splitGPT2(s string) []string {
 			continue
 		}
 
-		// Whitespace. '\s+(?!\S)': the longest run not followed by a non-space,
-		// which means stopping one short so the last space can join the next word.
-		// If that leaves nothing (a single space before a word), '\s+' takes it.
+		// whitespace: \s+(?!\S), else \s+
 		end := run(i, isS)
 		if end < len(rs) && end-i > 1 {
 			end--
@@ -300,10 +274,8 @@ func contraction(rs []rune) int {
 	return 0
 }
 
-// bytesToUnicode is GPT-2's byte-to-character map. The 188 bytes that are already
-// printable map to themselves; the other 68 (control characters, space, and a few
-// more) are moved up to codepoints 256..323, so every token in the vocabulary is
-// made of visible characters. That is why a space shows up as 'Ġ' (256+32).
+// bytesToUnicode is GPT-2's byte-to-printable-character map (space -> 'Ġ').
+// Details: docs/llama/tokenizer.md#bytestounicode
 func bytesToUnicode() [256]rune {
 	var m [256]rune
 	printable := func(b int) bool {

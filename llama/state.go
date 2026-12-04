@@ -1,7 +1,7 @@
 package llama
 
-// InferenceState is the per-sequence scratch space for a forward pass. It is
-// deliberately not part of Model: weights are shared and read-only, this is not.
+// InferenceState is per-sequence scratch space, kept out of the model on purpose.
+// Details: docs/llama/config.md#inferencestate
 type InferenceState struct {
 	x []float32
 }

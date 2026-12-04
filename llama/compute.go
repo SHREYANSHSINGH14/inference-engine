@@ -6,16 +6,8 @@ import (
 	"sync"
 )
 
-// MatMul multiplies two rank-2 tensors and returns a new contiguous tensor.
-//
-// Every read goes through the operands' own strides, which is what lets a caller
-// pass a transposed or per-head view directly instead of materialising it. A
-// weight matrix stored as [out, in] can be multiplied as [in, out] by handing in
-// w.T(), and no bytes move.
-//
-// Panics on a rank, dimension or bounds problem. By the time a matmul runs, the
-// shapes came from a model that was already checked when it loaded, so any of
-// these means the layer loop passed the wrong tensor, not that the input was bad.
+// MatMul multiplies two rank-2 tensors, read through their strides, into a new tensor.
+// Details: docs/llama/compute.md#matmul
 func MatMul(a, b *Tensor) *Tensor {
 	if len(a.Shape) != 2 || len(b.Shape) != 2 {
 		panic(fmt.Sprintf("MatMul: want two rank-2 tensors, got rank %d and rank %d", len(a.Shape), len(b.Shape)))
@@ -35,15 +27,8 @@ func MatMul(a, b *Tensor) *Tensor {
 	return out
 }
 
-// BatchedMatMul multiplies two tensors of equal rank >= 2 over their last two axes,
-// treating every leading axis as a batch: [..., M, K] @ [..., K, N] -> [..., M, N].
-//
-// Batch axes broadcast: a size-1 batch axis on either side is reused against every
-// index on the other side, so [1, M, K] @ [3, K, N] does three matmuls sharing one A.
-// That is what lets several query heads share one KV band without copying it.
-//
-// The result is a new contiguous tensor. The operands are read through their own
-// strides at every level, batch axes included, so any view works.
+// BatchedMatMul: [..., M, K] @ [..., K, N] -> [..., M, N], size-1 batch axes broadcast.
+// Details: docs/llama/compute.md#batchedmatmul
 func BatchedMatMul(a, b *Tensor) *Tensor {
 	rank := len(a.Shape)
 	if rank < 2 || len(b.Shape) != rank {
@@ -56,7 +41,7 @@ func BatchedMatMul(a, b *Tensor) *Tensor {
 		panic(fmt.Sprintf("BatchedMatMul: inner dimensions differ, %v and %v", a.Shape, b.Shape))
 	}
 
-	// Resolve the batch axes, broadcasting a size-1 axis against the other side.
+	// resolve batch axes, broadcasting a size-1 axis against the other side
 	outShape := make([]int, rank)
 	for d := 0; d < rank-2; d++ {
 		sa, sb := a.Shape[d], b.Shape[d]
@@ -81,16 +66,12 @@ func BatchedMatMul(a, b *Tensor) *Tensor {
 	return out
 }
 
-// batchRecurse walks the batch axes one at a time, carrying each operand's base
-// address down. When only the matrix axes remain, it builds 2-D views at those bases
-// and hands them to matmulInto.
-//
-// The bases are passed by value and a fresh child offset is computed every
-// iteration, so nothing accumulates across siblings.
+// batchRecurse walks the batch axes, then hands 2-D views to matmulInto.
+// Details: docs/llama/compute.md#batchrecurse
 func batchRecurse(a, b, out *Tensor, dim, aBase, bBase, oBase int, wg *sync.WaitGroup) {
 	rank := len(out.Shape)
 
-	// Base case: no batch axes left, so this is one 2-D matmul.
+	// base case: no batch axes left, one 2-D matmul
 	if dim == rank-2 {
 		aView := &Tensor{Data: a.Data, Offset: aBase, Shape: a.Shape[rank-2:], Strides: a.Strides[rank-2:]}
 		bView := &Tensor{Data: b.Data, Offset: bBase, Shape: b.Shape[rank-2:], Strides: b.Strides[rank-2:]}
@@ -100,7 +81,7 @@ func batchRecurse(a, b, out *Tensor, dim, aBase, bBase, oBase int, wg *sync.Wait
 	}
 
 	for i := 0; i < out.Shape[dim]; i++ {
-		// Broadcast: a size-1 axis stays at index 0, so its offset does not move.
+		// broadcast: a size-1 axis stays at index 0
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -121,31 +102,18 @@ func batchRecurse(a, b, out *Tensor, dim, aBase, bBase, oBase int, wg *sync.Wait
 	}
 }
 
-// matmulInto computes a @ b into dst. a is [M, K], b is [K, N], dst is [M, N], and
-// all three may have any offset and strides -- including dst, which is what lets
-// BatchedMatMul write each batch element straight into its slab of the output.
-//
-// One goroutine per output row, carried over from the original MatMul.
-//
-// TODO: one goroutine per output row gives no parallelism at all during decode.
-// There a.Shape[0] == 1, so a single goroutine does the entire matmul while the
-// other cores idle. Splitting over output columns, or over `inner` with a
-// reduction, would fix it. Left as-is deliberately.
+// matmulInto computes a [M, K] @ b [K, N] into dst [M, N], all three strided.
+// Details: docs/llama/compute.md#matmulinto
 func matmulInto(dst, a, b *Tensor) {
 	rows, inner, cols := a.Shape[0], a.Shape[1], b.Shape[1]
 
 	var wg sync.WaitGroup
 	for i := 0; i < rows; i++ {
 		wg.Add(1)
-		// i is passed explicitly rather than captured, so the goroutine's row does
-		// not depend on Go's loop-variable scoping rules.
 		go func(i int) {
 			defer wg.Done()
 
-			// Hoisted out of the k loop: for a fixed row i, a's row base address does
-			// not change as k advances, and for a fixed column j, b's column base does
-			// not either. Computing them inside the innermost loop would redo the same
-			// multiply-add `inner` times for no reason.
+			// row bases hoisted out of the k loop
 			aRow := a.Offset + i*a.Strides[0]
 			dRow := dst.Offset + i*dst.Strides[0]
 
@@ -179,12 +147,8 @@ func rmsNormRow(out, x, w []float32, eps float32) {
 	}
 }
 
-// rmsNorm applies rmsNormRow to each row of x [seq, dim].
-//
-// Both operands must be contiguous. rmsNormRow takes plain []float32 and walks it
-// one element at a time, which can only express a stride of 1; a transposed or
-// column-sliced view has gaps that a slice cannot represent, so handing one over
-// would normalize the wrong numbers rather than fail.
+// rmsNorm applies rmsNormRow to each row of a contiguous x [seq, dim].
+// Details: docs/llama/compute.md#rmsnorm
 func rmsNorm(x, w *Tensor, eps float32) *Tensor {
 	if x.Rank() != 2 {
 		panic(fmt.Sprintf("rmsNorm: x must be rank 2 [seq, dim], got shape %v", x.Shape))
@@ -198,10 +162,7 @@ func rmsNorm(x, w *Tensor, eps float32) *Tensor {
 
 	seq, dim := x.Shape[0], x.Shape[1]
 
-	// Offset still matters even though both are contiguous: IsContiguous only says the
-	// strides are row-major, not that the view begins at Data[0]. Slicing whole rows
-	// off a bigger tensor leaves it contiguous with a non-zero Offset, so every raw
-	// slice has to start from there. Contiguity is what guarantees Strides[0] == dim.
+	// raw slices start at Offset: contiguous does not mean it begins at Data[0]
 	wRow := w.Data[w.Offset : w.Offset+dim]
 
 	out := NewTensor(seq, dim)
@@ -212,26 +173,8 @@ func rmsNorm(x, w *Tensor, eps float32) *Tensor {
 	return out
 }
 
-// rope folds absolute position into a query or key tensor by rotating pairs of
-// elements, in place.
-//
-// x is [seq, dim]: one row per token, every head laid end to end within a row. Each
-// row is rotated by its own position, so row r uses position pos+r. pos is where
-// this batch of rows starts in the sequence -- 0 when running a prompt from the
-// beginning, and the current cache length when decoding one token at a time.
-//
-// Within a head only the first rotaryDim elements rotate; anything past that is left
-// exactly as it was, which is how partial-rotary architectures are expressed. Pass
-// rotaryDim == headDim to rotate everything.
-//
-// interleaved picks which elements are paired, and the two conventions are not
-// interchangeable:
-//
-//   - false: rotate_half, what HuggingFace Llama uses. Pair j with j+rotaryDim/2.
-//   - true:  GPT-J style. Pair adjacent elements, 2j with 2j+1.
-//
-// Config.RopeInterleaved holds the right value for a given model. Choosing wrongly
-// produces fluent-looking nonsense rather than an error.
+// rope rotates element pairs of x [seq, dim] in place; row r is at position pos+r.
+// Details: docs/llama/compute.md#rope
 func rope(x *Tensor, headDim int, theta float32, pos, rotaryDim int, interleaved bool) {
 	if x.Rank() != 2 {
 		panic(fmt.Sprintf("rope: x must be rank 2 [seq, dim], got shape %v", x.Shape))
@@ -240,15 +183,11 @@ func rope(x *Tensor, headDim int, theta float32, pos, rotaryDim int, interleaved
 	half := rotaryDim / 2
 
 	for r := 0; r < seq; r++ {
-		// Absolute position of this row in the sequence, which is what the angle is
-		// proportional to.
-		p := pos + r
+		p := pos + r // absolute position of this row
 
 		for base := 0; base < dim; base += headDim {
 			for j := 0; j < half; j++ {
-				// The exponent is 2j/rotaryDim, so j == 0 is the fastest rotation (freq 1,
-				// fine positional detail) and j == half-1 the slowest (coarse, long-range).
-				// base is not involved: every head walks the same ladder from the top.
+				// j == 0 fastest rotation, j == half-1 slowest; same ladder in every head
 				freq := 1.0 / math.Pow(float64(theta), float64(2*j)/float64(rotaryDim))
 				angle := float64(p) * freq
 				cos := float32(math.Cos(angle))
@@ -269,23 +208,8 @@ func rope(x *Tensor, headDim int, theta float32, pos, rotaryDim int, interleaved
 	}
 }
 
-// applyCausalMask blanks out the scores a token is not allowed to see, in place.
-//
-// scores is [seq, kvLen]: one row per query token, one column per key available to
-// attend to. Row r is the query at absolute position pos+r, so it may only look at
-// keys for positions 0..pos+r; everything to the right of that is set to negative
-// infinity. exp(-Inf) is 0, so those columns contribute nothing to the softmax and
-// drop out of the weighted average entirely.
-//
-// pos is where this batch of query rows starts, the same meaning it has in rope.
-// With pos == 0 and kvLen == seq this is the plain lower-triangular mask used when
-// running a prompt from the beginning. During decode there is one row and kvLen is
-// the cache length, so pos+r lands on the last column and nothing gets masked --
-// the cache only ever holds the past.
-//
-// Row r always keeps at least column pos+r, its own position, so no row can be
-// fully masked. That matters because an all-masked row would make the softmax
-// divide zero by zero.
+// applyCausalMask sets scores [seq, kvLen] to -Inf right of each row's position, in place.
+// Details: docs/llama/compute.md#applycausalmask
 func applyCausalMask(scores *Tensor, pos int) {
 	if scores.Rank() != 2 {
 		panic(fmt.Sprintf("applyCausalMask: scores must be rank 2 [seq, kvLen], got shape %v", scores.Shape))
@@ -294,22 +218,15 @@ func applyCausalMask(scores *Tensor, pos int) {
 	negInf := float32(math.Inf(-1))
 
 	for r := 0; r < seq; r++ {
-		// Start one past this row's own position, so the loop only touches the columns
-		// that are actually masked and needs no test inside it.
+		// start one past this row's own position
 		for c := pos + r + 1; c < kvLen; c++ {
 			scores.Set(negInf, r, c)
 		}
 	}
 }
 
-// silu applies x / (1 + e^-x) elementwise to every element of t [seq, dim],
-// returning a new tensor of the same shape.
-//
-// Purely elementwise, so there is no row structure to respect -- unlike softmax,
-// which has to group by row. The nested loop just covers all Shape[0]*Shape[1]
-// elements, going through At/Set so a view works as input.
-//
-// The arithmetic is done in float64 and stored back as float32.
+// silu applies x / (1 + e^-x) elementwise to t [seq, dim], returning a new tensor.
+// Details: docs/llama/compute.md#silu
 func silu(t *Tensor) *Tensor {
 	if t.Rank() != 2 {
 		panic(fmt.Sprintf("silu: t must be rank 2 [seq, dim], got shape %v", t.Shape))
@@ -327,22 +244,8 @@ func silu(t *Tensor) *Tensor {
 	return out
 }
 
-// softmax turns each ROW of z into a probability distribution. z is [seq, size] and
-// the result is a new tensor of the same shape; every row is normalized against its
-// own max and sum, independently of the others.
-//
-// Row-wise is what attention needs: a [T, n] score matrix where row r holds one
-// query's scores against every key, and each of those rows has to sum to 1 alone.
-//
-// There is deliberately no temperature parameter. Temperature is z/T applied to the
-// INPUT, which is a sampling policy, not part of softmax -- and attention is the
-// only caller in the engine, where it must always be 1. A parameter every correct
-// caller sets to the identity is a footgun, not an API. Whatever samples divides the
-// logits first and calls this.
-//
-// The row max is subtracted before exp() purely for numerical safety. It does not
-// change the result mathematically, but it keeps exp() from overflowing on large
-// scores and makes masked -Inf entries underflow to exactly 0.
+// softmax normalizes each ROW of z [seq, size] into a distribution, into a new tensor.
+// Details: docs/llama/compute.md#softmax
 func softmax(z *Tensor) *Tensor {
 	if z.Rank() != 2 {
 		panic(fmt.Sprintf("softmax: z must be rank 2 [seq, size], got shape %v", z.Shape))
@@ -355,8 +258,7 @@ func softmax(z *Tensor) *Tensor {
 	out := NewTensor(seq, size)
 
 	for r := 0; r < seq; r++ {
-		// Seed with the row's first element so m is always a real member of the row,
-		// then scan the rest. Starting the loop at 0 would compare it with itself.
+		// row max, seeded with the first element
 		m := float64(z.At(r, 0))
 		for i := 1; i < size; i++ {
 			if v := float64(z.At(r, i)); v > m {
@@ -378,15 +280,8 @@ func softmax(z *Tensor) *Tensor {
 	return out
 }
 
-// argMax returns the index of the largest value in t, which must be a single row
-// [1, size]. That is the shape of a logits tensor, so the result is a token ID.
-//
-// Ties go to the lowest index, matching numpy and torch.
-//
-// The running max is seeded with the first element rather than with zero, so a row
-// of entirely negative values reports its real maximum instead of index 0. Note
-// that NaN never compares greater than anything, so a row containing one does not
-// report it -- that hides upstream damage rather than surfacing it.
+// argMax returns the index of the largest value in a single row [1, size].
+// Details: docs/llama/compute.md#argmax
 func argMax(t *Tensor) int {
 	if t.Rank() != 2 || t.Shape[0] != 1 {
 		panic(fmt.Sprintf("argMax: t must be a single row [1, size], got shape %v", t.Shape))

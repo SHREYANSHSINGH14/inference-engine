@@ -2,22 +2,13 @@ package llama
 
 import "sync"
 
-// Sessions holds one KV cache per session, keyed by a session ID the caller picks.
-//
-// It lives beside the model, not in it: the model is weights only and shared by
-// every session, while each session's cache is its own conversation so far.
-//
-// The mutex guards the MAP, not the caches in it. Looking up, adding and removing
-// sessions is safe from any goroutine. Running two Forward calls on the SAME
-// session at once is not: both would read the same position and write the same
-// rows. One session is one conversation, so its steps happen one after another;
-// different sessions can run in parallel.
+// Sessions holds one KV cache per session ID. The mutex guards the map, not the caches.
+// Details: docs/llama/sessions.md#sessions
 type Sessions struct {
 	mu     sync.Mutex
 	caches map[string]*KVCache
 
-	// Every cache is sized the same way, so the store owns the sizing and callers
-	// only ever deal in session IDs.
+	// the store owns cache sizing; callers only deal in IDs
 	config Config
 	maxT   int
 }
@@ -32,10 +23,7 @@ func NewSessions(c Config, maxT int) *Sessions {
 }
 
 // Get returns the cache for id, creating an empty one the first time id is seen.
-//
-// A new session starts at position 0, so its first Forward is the prefill of its
-// prompt. Each cache is ~24 MB at maxT 512 (30 layers x K and V x 3 heads x 512 x
-// 64 floats), allocated here and not again.
+// Details: docs/llama/sessions.md#get
 func (s *Sessions) Get(id string) *KVCache {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -48,8 +36,7 @@ func (s *Sessions) Get(id string) *KVCache {
 	return c
 }
 
-// End drops a session and its cache, so the memory can be collected. Ending an
-// unknown id does nothing.
+// End drops a session and its cache. Ending an unknown id does nothing.
 func (s *Sessions) End(id string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
