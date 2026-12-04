@@ -6,31 +6,70 @@ import (
 	"sync"
 )
 
+// Segment is one session's run of consecutive rows in a batched x: the cache those
+// rows extend, and how many rows there are.
+//
+// A batch is a []Segment in row order. Row offsets are not stored: segment i starts
+// where segment i-1 ended, so they are the running sum of Len.
+//
+// A session may appear in AT MOST ONE segment per batch. Infer reads each cache's
+// position and advances it once per segment, so two segments on one cache would
+// both start at the same position and overwrite each other's keys and values. The
+// scheduler guarantees this -- one in-flight request per conversation, as in any
+// chat application -- and Infer assumes it.
+type Segment struct {
+	Cache *KVCache
+	Len   int
+}
+
+// segmentRun is a Segment resolved for one pass: where its rows start in x, and the
+// absolute position of its first row in its own sequence. Both are fixed before
+// layer 0 and shared by all 30 layers.
+type segmentRun struct {
+	cache *KVCache
+	off   int // first row in x
+	n     int // number of rows
+	pos   int // absolute position of row off in this session's sequence
+}
+
 // Infer runs the stack of decoder layers over x [T, dim] and applies the final
-// norm, returning [T, dim]. cache is the sequence being extended: x's rows are
-// written into it at the next free positions, and attention reads all of it.
+// norm, returning [T, dim]. x packs the rows of several sessions back to back, laid
+// out as segs describes; T is the sum of their Len. Each segment's rows are written
+// into its own cache at that cache's next free positions, and its attention reads
+// only that cache.
 //
 // x comes in as the embedding rows for the T token IDs and comes out as the
 // hidden state the classifier reads. Every block has the same shape in and out,
 // which is what lets them be stacked in a plain loop.
 //
-// What is not here yet: turning token IDs into x, and turning the result into
-// per-token logits. Both sit outside this function.
-func (m *LlamaForCausalLM) Infer(cache *KVCache, x *Tensor) *Tensor {
-	// pos is the absolute position of x's first row, read ONCE before anything
-	// writes. All 30 layers need the same value, and the three places that care --
-	// rope on q, rope on k, and the causal mask -- must agree exactly.
-	pos := cache.N()
-
-	// Advance once per pass, not once per layer: every layer writes the same rows,
-	// so advancing inside Block would move n by 30*T. Doing it before the loop is
-	// also what lets GetK/GetV see the rows this pass is about to write.
-	cache.Advance(x.Shape[0])
+// What is not here: turning token IDs into x, and turning the result into logits.
+// Both sit outside this function.
+func (m *LlamaForCausalLM) Infer(segs []Segment, x *Tensor) *Tensor {
+	// Resolve every segment before anything writes. Per segment this is the same
+	// rule the single-session version had, applied N times:
+	//
+	//   pos is read ONCE, before any layer writes. All 30 layers need the same value,
+	//   and the three places that care -- rope on q, rope on k, and the causal mask
+	//   -- must agree exactly.
+	//
+	//   Advance once per pass, not once per layer: every layer writes the same rows,
+	//   so advancing inside Block would move n by 30*len. Doing it before the loop is
+	//   also what lets GetK/GetV see the rows this pass is about to write.
+	//
+	// Reading and advancing in the same iteration is only safe because each cache
+	// appears in one segment (see Segment).
+	runs := make([]segmentRun, len(segs))
+	off := 0
+	for i, s := range segs {
+		runs[i] = segmentRun{cache: s.Cache, off: off, n: s.Len, pos: s.Cache.N()}
+		s.Cache.Advance(s.Len)
+		off += s.Len
+	}
 
 	// 30 identical blocks, each one reading the previous one's output
 	blockCount := m.Config().NLayers
 	for i := 0; i < blockCount; i++ {
-		m.Block(cache, x, i, pos)
+		m.Block(runs, x, i)
 	}
 
 	// final norm, with model.norm.weight -- one for the whole model rather than
@@ -59,19 +98,36 @@ func (m *LlamaForCausalLM) Infer(cache *KVCache, x *Tensor) *Tensor {
 // The layer is split into three parts at the one place where rows stop being
 // independent. Every op in parts 1 and 3 -- norms, projections, SwiGLU, residual
 // adds -- computes row r from row r alone. Only attention (part 2) makes a row read
-// other rows, through the KV cache. That boundary is what continuous batching will
-// cut along: rows from several sessions can share parts 1 and 3, and only part 2
-// has to know which rows belong to which session.
+// other rows, through the KV cache. That boundary is what continuous batching cuts
+// along: parts 1 and 3 run once over every session's rows together, so each weight
+// is read once per batch rather than once per session, and only part 2 runs per
+// session.
 //
-//	part 1  blockProject      x            -> q, k, v        per row
-//	part 2  blockAttend       q, k, v      -> o              per session
-//	part 3  blockOutput       o, x         -> x (in place)   per row
+//	part 1  blockProject      x            -> q, k, v        all rows at once
+//	part 2  blockAttend       q, k, v      -> o              once per segment
+//	part 3  blockOutput       o, x         -> x (in place)   all rows at once
 //
 // For SmolLM2 the shapes are dim 576, 9 query heads and 3 kv heads of head_dim 64,
 // and an MLP inner width of 1536.
-func (m *LlamaForCausalLM) Block(cache *KVCache, x *Tensor, blockIdx, pos int) *Tensor {
+func (m *LlamaForCausalLM) Block(runs []segmentRun, x *Tensor, blockIdx int) *Tensor {
 	q, k, v := m.blockProject(x, blockIdx)
-	o := m.blockAttend(cache, q, k, v, blockIdx, pos)
+
+	// Each segment attends over its own cache only. Its rows of q, k and v are row
+	// views -- Slice on axis 0 moves Offset, copies nothing -- and rope, SetKV and
+	// attention all read through strides and Offset, so a view behaves exactly like
+	// a standalone [n, width] tensor. rope rotates those rows in place in the shared
+	// q and k, which is fine: no other segment touches them.
+	parts := make([]*Tensor, len(runs))
+	for i, r := range runs {
+		qi := q.Slice(0, r.off, r.off+r.n)
+		ki := k.Slice(0, r.off, r.off+r.n)
+		vi := v.Slice(0, r.off, r.off+r.n)
+		parts[i] = m.blockAttend(r.cache, qi, ki, vi, blockIdx, r.pos)
+	}
+
+	// Rejoin in segment order, so row r of o is row r of x again.   -> [T, 576]
+	o := Concat(parts...)
+
 	return m.blockOutput(x, o, blockIdx)
 }
 

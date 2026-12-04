@@ -229,6 +229,32 @@ func (t *Tensor) Reshape(shape ...int) (*Tensor, error) {
 	}, nil
 }
 
+// Concat joins tensors along axis 0 into a NEW contiguous tensor: the rows of
+// parts[0], then the rows of parts[1], and so on. Every part must have the same
+// shape after axis 0.
+//
+// Each part must be contiguous (Offset may be anything). Then its elements are one
+// unbroken run of Data starting at Offset, already in row order, so joining is just
+// copying each run in after the previous one -- no index arithmetic per element.
+// That is why blockAttend promises a contiguous result: it is what makes this a
+// plain append.
+func Concat(parts ...*Tensor) *Tensor {
+	rows := 0
+	for _, p := range parts {
+		rows += p.Shape[0]
+	}
+	shape := append([]int{rows}, parts[0].Shape[1:]...)
+	out := NewTensor(shape...)
+
+	dst := 0
+	for _, p := range parts {
+		n := product(p.Shape)
+		copy(out.Data[dst:dst+n], p.Data[p.Offset:p.Offset+n])
+		dst += n
+	}
+	return out
+}
+
 // valid reports whether every element this tensor claims to describe is actually
 // inside Data. Assumes non-negative strides, so the furthest reachable address is
 // the one with every index at its maximum.
