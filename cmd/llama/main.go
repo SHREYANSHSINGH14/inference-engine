@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"flag"
 	"fmt"
 	"os"
@@ -72,6 +73,8 @@ func main() {
 	topK := flag.Int("topk", 40, "restrict sampling to the K highest-scoring tokens; 0 is the whole vocabulary")
 	seed := flag.Int64("seed", 1, "RNG seed, so a sampled run can be reproduced")
 	ctx := flag.Int("ctx", llama.DefaultMaxSeqLen, "context size in tokens: the most a sequence can hold, prompt and output together (~47 KB of cache per token)")
+	prompts := flag.String("prompts", "", "file with one text prompt per line; runs them all at once, each in its own session")
+	budget := flag.Int("budget", 32, "most rows (tokens) one forward pass may hold across all sessions; longer prompts are fed in chunks")
 	chat := flag.Bool("chat", false, "interactive chat; unless set explicitly, -model becomes SmolLM2-135M-Instruct, -temp 0.2 and -max 200")
 	flag.Parse()
 
@@ -113,8 +116,23 @@ func main() {
 		os.Exit(1)
 	}
 
+	// Every mode goes through the scheduler, even with one session: it is the only
+	// path into the model. Cancelling stops it between passes.
+	sched := llama.NewScheduler(model, *budget)
+	runCtx, stop := context.WithCancel(context.Background())
+	defer stop()
+	go sched.Run(runCtx)
+
 	if *chat {
-		runChat(model, tok, llama.NewSampler(*temp, *topK, *seed), *maxNew, *ctx)
+		runChat(model, tok, sched, llama.NewSampler(*temp, *topK, *seed), *maxNew, *ctx)
+		return
+	}
+
+	if *prompts != "" {
+		if err := runBatch(model, tok, sched, *prompts, *temp, *topK, *seed, *maxNew, *ctx); err != nil {
+			fmt.Fprintln(os.Stderr, "error:", err)
+			os.Exit(1)
+		}
 		return
 	}
 
@@ -161,28 +179,27 @@ func main() {
 	// RNG and stays reproducible for comparing against a reference.
 	sampler := llama.NewSampler(*temp, *topK, *seed)
 
-	// feed is what goes through the model this step. The first pass is prefill -- the
-	// whole prompt at once. After that the KV cache already holds every earlier
-	// token, so each step feeds only the new one. Feeding the whole prompt again
-	// would re-append it to the cache and corrupt every position.
-	feed := tokens
+	// The scheduler feeds the prompt (in chunks if it is longer than -budget), then
+	// feeds each sampled token back in, and sends every sampled token here. It
+	// closes the channel after EOS or after -max tokens.
+	out, err := sched.Submit(llama.Request{Cache: cache, Prompt: tokens, MaxNew: *maxNew, Sampler: sampler})
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
+		os.Exit(1)
+	}
 
 	fwdStart := time.Now()
 	stopped := ""
-	for len(tokens)-promptLen < *maxNew {
-		pred := model.Forward(cache, feed, sampler)
-
+	for pred := range out {
 		if pred == eos {
 			stopped = fmt.Sprintf("end-of-text token %d", eos)
-			break
+			continue // the channel closes right after EOS
 		}
 
 		tokens = append(tokens, pred)
 		text := tok.Decode(tokens)
 		fmt.Print(text[len(printed):])
 		printed = text
-
-		feed = []int{pred}
 	}
 	elapsed := time.Since(fwdStart)
 	fmt.Print("\n\n") // end the streamed text so the summary starts on its own line

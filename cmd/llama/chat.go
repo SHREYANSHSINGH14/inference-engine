@@ -37,7 +37,7 @@ const multiLineFence = `"""`
 // turn feeds only the NEW tokens -- the user's message wrapped in the template --
 // and never re-runs the conversation so far. That is the KV cache doing across
 // turns what it already did across tokens.
-func runChat(model *llama.LlamaForCausalLM, tok *llama.Tokenizer, sampler *llama.Sampler, maxNew, ctx int) {
+func runChat(model *llama.LlamaForCausalLM, tok *llama.Tokenizer, sched *llama.Scheduler, sampler *llama.Sampler, maxNew, ctx int) {
 	sessions := llama.NewSessions(model.Config(), ctx)
 	const sessionID = "chat"
 	defer sessions.End(sessionID)
@@ -118,31 +118,34 @@ func runChat(model *llama.LlamaForCausalLM, tok *llama.Tokenizer, sampler *llama
 			feed = fresh
 		}
 
-		// The first Forward feeds len(feed) tokens and each later one feeds one, so
-		// r replies fill N + len(feed) + (r-1) positions. That must stay within ctx.
+		// The prompt fills len(feed) positions and each reply token but the last fills
+		// one more, so r replies fill N + len(feed) + (r-1). That must stay within ctx.
 		budget := min(maxNew, ctx-cache.N()-len(feed)+1)
+
+		// The scheduler counts EOS as one of the budget tokens, like the old loop did.
+		out, err := sched.Submit(llama.Request{Cache: cache, Prompt: feed, MaxNew: budget, Sampler: sampler})
+		if err != nil {
+			fmt.Println("error:", err)
+			return
+		}
 
 		fmt.Print("bot> ")
 		start := time.Now()
 		var reply []int
 		printed := ""
 		endedCleanly = false
-		for len(reply) < budget {
-			pred := model.Forward(cache, feed, sampler)
+		for pred := range out {
+			pending = []int{pred}
 			if pred == eos {
-				pending = []int{pred}
 				endedCleanly = true
-				break
+				continue // the channel closes right after EOS
 			}
 			reply = append(reply, pred)
-			pending = []int{pred}
 
 			// Print only what this token added; see the streaming note in main.
 			s := tok.Decode(reply)
 			fmt.Print(s[len(printed):])
 			printed = s
-
-			feed = []int{pred}
 		}
 
 		elapsed := time.Since(start)
