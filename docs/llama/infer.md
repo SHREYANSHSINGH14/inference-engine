@@ -83,6 +83,22 @@ part 3  blockOutput       o, x         -> x (in place)   all rows at once
 `Offset`, so a view behaves exactly like a standalone `[n, width]` tensor. `rope` rotates those
 rows in place in the shared q and k, which is fine: no other segment touches them.
 
+**Segments attend in parallel.** Each segment's `blockAttend` runs in its own goroutine, and
+`Block` waits for all of them before `Concat`. Nothing they write overlaps:
+
+| What a goroutine writes | Why no other goroutine touches it |
+|---|---|
+| its rows of q and k (`rope`, in place) | segments cover disjoint row ranges `[off, off+n)` |
+| its cache (`SetKV`) | at most one segment per session per batch, so no two segments share a cache |
+| `parts[i]` | each goroutine owns one index |
+| the k/v view's `Shape`/`Strides` (`attention` adds an axis) | `GetK`/`GetV` return a fresh view per call |
+
+All of them only read the weights. The one-segment-per-session invariant now matters for memory
+safety as well as correctness: two segments of the same session in one batch would be a data race
+on that cache, not just a wrong position. `go test -race` with two or more sessions would catch
+it, but no test runs that today. Results stay bit-identical to the sequential loop, because each
+segment's arithmetic is unchanged and only the order in which segments run differs.
+
 **Rejoining.** The per-segment outputs are joined with `Concat` in segment order, so row `r` of
 `o` lines up with row `r` of `x` again.
 

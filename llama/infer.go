@@ -52,14 +52,20 @@ func (m *LlamaForCausalLM) Infer(segs []Segment, x *Tensor) *Tensor {
 func (m *LlamaForCausalLM) Block(runs []segmentRun, x *Tensor, blockIdx int) *Tensor {
 	q, k, v := m.blockProject(x, blockIdx)
 
-	// each segment attends over its own cache, through row views
+	// each segment attends over its own cache, through row views, one goroutine per segment
 	parts := make([]*Tensor, len(runs))
+	var wg sync.WaitGroup
 	for i, r := range runs {
-		qi := q.Slice(0, r.off, r.off+r.n)
-		ki := k.Slice(0, r.off, r.off+r.n)
-		vi := v.Slice(0, r.off, r.off+r.n)
-		parts[i] = m.blockAttend(r.cache, qi, ki, vi, blockIdx, r.pos)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			qi := q.Slice(0, r.off, r.off+r.n)
+			ki := k.Slice(0, r.off, r.off+r.n)
+			vi := v.Slice(0, r.off, r.off+r.n)
+			parts[i] = m.blockAttend(r.cache, qi, ki, vi, blockIdx, r.pos)
+		}()
 	}
+	wg.Wait()
 
 	// rejoin in segment order                                  -> [T, 576]
 	o := Concat(parts...)
