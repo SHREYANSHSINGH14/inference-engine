@@ -25,3 +25,6 @@ reference/
 *.test
 *.out
 *.prof
+
+# Binary built by the README instructions (go build -o llama-engine ./cmd/llama)
+/llama-engine
